@@ -21,6 +21,7 @@ pub const DType = enum(u8) {
     i64 = 2,
     i32 = 3,
     u8 = 4,
+    i8 = 5,
 };
 
 pub const Tensor = struct {
@@ -61,8 +62,8 @@ pub const Package = struct {
         return self.find(name) orelse error.TensorNotFound;
     }
 
-    /// Allocate an aligned f32 array and fill it from a f32 or f16 tensor
-    /// (f16 upcast is lossless). Errors on integer tensors.
+    /// Allocate an aligned f32 array and fill it from a f32, f16, or per-channel
+    /// symmetric i8 tensor (with companion `<name>.__scale` f32 vector).
     pub fn getF32(self: *const Package, allocator: std.mem.Allocator, name: []const u8) ![]f32 {
         const t = try self.must(name);
         const n = t.numel();
@@ -83,9 +84,33 @@ pub const Package = struct {
                     out[i] = f16u.fromBits(bits);
                 }
             },
+            .i8 => {
+                var sname_buf: [256]u8 = undefined;
+                const sname = try std.fmt.bufPrint(&sname_buf, "{s}.__scale", .{name});
+                const scales = try self.getF32(allocator, sname);
+                defer allocator.free(scales);
+                const out_ch: usize = if (t.dims.len > 0) @intCast(t.dims[0]) else 1;
+                if (scales.len != out_ch or out_ch == 0 or (n % out_ch) != 0) return error.BadScaleShape;
+                const stride = n / out_ch;
+                var c: usize = 0;
+                while (c < out_ch) : (c += 1) {
+                    const sc = scales[c];
+                    const base = c * stride;
+                    var j: usize = 0;
+                    while (j < stride) : (j += 1) {
+                        const q: i8 = @bitCast(t.bytes[base + j]);
+                        out[base + j] = @as(f32, @floatFromInt(q)) * sc;
+                    }
+                }
+            },
             else => return error.NotFloatTensor,
         }
         return out;
+    }
+
+    pub fn getBytes(self: *const Package, name: []const u8) ![]const u8 {
+        const t = try self.must(name);
+        return t.bytes;
     }
 
     pub fn getI64(self: *const Package, allocator: std.mem.Allocator, name: []const u8) ![]i64 {

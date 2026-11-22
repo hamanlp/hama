@@ -12,6 +12,7 @@ const pkg = @import("pkg.zig");
 const Enc = @import("models/g2p_encoder.zig");
 const Dec = @import("models/g2p_decoder.zig");
 const Asr = @import("models/asr.zig");
+const AsrV4 = @import("models/asr_v4.zig");
 const P2g = @import("models/p2g.zig");
 
 const galloc = std.heap.page_allocator;
@@ -19,6 +20,7 @@ const galloc = std.heap.page_allocator;
 const EncoderHandle = struct { model: Enc.Encoder };
 const DecoderHandle = struct { model: Dec.Decoder };
 const AsrHandle = struct { model: Asr.Asr };
+const AsrV4Handle = struct { model: AsrV4.AsrV4 };
 const P2gHandle = struct { model: P2g.P2G };
 
 export fn hama_version() u32 {
@@ -217,4 +219,66 @@ export fn hama_p2g_greedy_align(
     defer arena.deinit();
     const n = h.model.greedyCached(arena.allocator(), prefix_ids[0..P], mn, eos, pad, out[0..mn], out_align[0..mn]) catch return -1;
     return @intCast(n);
+}
+
+// ------------------------- Tiny-ASR v4 Dual-Head ABI ------------------------- //
+
+fn loadAsrV4(data: [*]const u8, len: usize) !*AsrV4Handle {
+    var p = try pkg.parse(galloc, data[0..len]);
+    defer p.deinit();
+    const h = try galloc.create(AsrV4Handle);
+    errdefer galloc.destroy(h);
+    h.model = try AsrV4.AsrV4.init(galloc, &p);
+    return h;
+}
+
+export fn hama_asr_v4_load(data: [*]const u8, len: usize) ?*AsrV4Handle {
+    return loadAsrV4(data, len) catch null;
+}
+
+export fn hama_asr_v4_free(h: ?*AsrV4Handle) void {
+    if (h) |hh| {
+        hh.model.deinit();
+        galloc.destroy(hh);
+    }
+}
+
+export fn hama_asr_v4_text_vocab(h: *const AsrV4Handle) i64 {
+    return @intCast(h.model.spec.num_text_classes);
+}
+
+export fn hama_asr_v4_phoneme_vocab(h: *const AsrV4Handle) i64 {
+    return @intCast(h.model.spec.num_phoneme_classes);
+}
+
+export fn hama_asr_v4_num_text_frames(h: *const AsrV4Handle, n: i64) i64 {
+    return @intCast(h.model.spec.numTextFrames(@intCast(n)));
+}
+
+export fn hama_asr_v4_num_phoneme_frames(h: *const AsrV4Handle, n: i64) i64 {
+    return @intCast(h.model.spec.numPhonemeFrames(@intCast(n)));
+}
+
+export fn hama_asr_v4_run(
+    h: *const AsrV4Handle,
+    wav: [*]const f32,
+    n: i64,
+    text_log_probs: ?[*]f32,
+    phoneme_log_probs: ?[*]f32,
+    out_text_frames: ?*i64,
+    out_phoneme_frames: ?*i64,
+) i32 {
+    const N: usize = @intCast(n);
+    var arena = std.heap.ArenaAllocator.init(galloc);
+    defer arena.deinit();
+    const t_tx = h.model.spec.numTextFrames(N);
+    const t_ph = h.model.spec.numPhonemeFrames(N);
+    const out: AsrV4.AsrV4Out = .{
+        .text_log_probs = if (text_log_probs) |ptr| ptr[0 .. t_tx * h.model.spec.num_text_classes] else null,
+        .phoneme_log_probs = if (phoneme_log_probs) |ptr| ptr[0 .. t_ph * h.model.spec.num_phoneme_classes] else null,
+    };
+    const lens = h.model.forward(arena.allocator(), wav[0..N], out) catch return -1;
+    if (out_text_frames) |p| p.* = @intCast(lens.text_frames);
+    if (out_phoneme_frames) |p| p.* = @intCast(lens.phoneme_frames);
+    return 0;
 }

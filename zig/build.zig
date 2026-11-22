@@ -35,6 +35,8 @@ pub fn build(b: *std.Build) void {
     test_mod.addAnonymousImport("fixture_decoder1", .{ .root_source_file = b.path("src/models/fixtures/decoder_step1.hama") });
     test_mod.addAnonymousImport("fixture_g2p", .{ .root_source_file = b.path("src/models/fixtures/g2p_hello.hama") });
     test_mod.addAnonymousImport("fixture_asr", .{ .root_source_file = b.path("src/models/fixtures/asr_short.hama") });
+    test_mod.addAnonymousImport("fixture_asr_v4_model", .{ .root_source_file = b.path("src/models/fixtures/asr_v4_model_i8.hama") });
+    test_mod.addAnonymousImport("fixture_asr_v4_oracle", .{ .root_source_file = b.path("src/models/fixtures/asr_v4_oracle.hama") });
     const tests = b.addTest(.{ .root_module = test_mod });
     const run_tests = b.addRunArtifact(tests);
     const test_step = b.step("test", "Run unit tests");

@@ -32,6 +32,21 @@ interface WasmExports {
     h: number, prefixIds: number, prefixLen: number, maxNew: number, eos: bigint, pad: bigint,
     out: number, outAlign: number,
   ) => bigint;
+  hama_encoder_free?: (h: number) => void;
+  hama_decoder_free?: (h: number) => void;
+  hama_asr_free?: (h: number) => void;
+  hama_p2g_free?: (h: number) => void;
+  hama_asr_v4_load: (data: number, len: number) => number;
+  hama_asr_v4_free: (h: number) => void;
+  hama_asr_v4_text_vocab: (h: number) => number;
+  hama_asr_v4_phoneme_vocab: (h: number) => number;
+  hama_asr_v4_num_text_frames: (h: number, n: number) => number;
+  hama_asr_v4_num_phoneme_frames: (h: number, n: number) => number;
+  hama_asr_v4_run: (
+    h: number, wav: number, n: number,
+    textLogProbs: number, phonemeLogProbs: number,
+    outTextFrames: number, outPhonemeFrames: number,
+  ) => number;
 }
 
 export const ENC_FEAT = 192;
@@ -242,5 +257,52 @@ export class HamaEngine {
     this.ex.hama_free(lpPtr, T * ASR_VOCAB * 4);
     this.ex.hama_free(olPtr, 8);
     return { logProbs, T, outLength };
+  }
+
+  loadAsrV4(bytes: Uint8Array): number {
+    const ptr = this.ex.hama_alloc(bytes.length);
+    if (ptr === 0) throw new Error("hama_alloc failed");
+    this.writeBytes(ptr, bytes);
+    const h = this.ex.hama_asr_v4_load(ptr, bytes.length);
+    this.ex.hama_free(ptr, bytes.length);
+    if (h === 0) throw new Error("hama_asr_v4_load failed");
+    return h;
+  }
+
+  freeAsrV4(h: number): void {
+    this.ex.hama_asr_v4_free(h);
+  }
+
+  asrV4Run(h: number, wav: Float32Array): {
+    textLogProbs: Float32Array | null;
+    textFrames: number;
+    textVocab: number;
+    phonemeLogProbs: Float32Array | null;
+    phonemeFrames: number;
+    phonemeVocab: number;
+  } {
+    const N = wav.length;
+    const textVocab = this.ex.hama_asr_v4_text_vocab(h);
+    const phonemeVocab = this.ex.hama_asr_v4_phoneme_vocab(h);
+    const nt = this.ex.hama_asr_v4_num_text_frames(h, N);
+    const np = this.ex.hama_asr_v4_num_phoneme_frames(h, N);
+    const wavPtr = this.ex.hama_alloc(N * 4);
+    const tPtr = textVocab > 0 ? this.ex.hama_alloc(nt * textVocab * 4) : 0;
+    const pPtr = phonemeVocab > 0 ? this.ex.hama_alloc(np * phonemeVocab * 4) : 0;
+    const otPtr = this.ex.hama_alloc(8);
+    const opPtr = this.ex.hama_alloc(8);
+    this.writeF32(wavPtr, wav);
+    const rc = this.ex.hama_asr_v4_run(h, wavPtr, N, tPtr, pPtr, otPtr, opPtr);
+    if (rc !== 0) throw new Error("hama_asr_v4_run failed");
+    const textFrames = Number(this.readI64(otPtr, 1)[0]);
+    const phonemeFrames = Number(this.readI64(opPtr, 1)[0]);
+    const textLogProbs = tPtr ? this.readF32(tPtr, textFrames * textVocab) : null;
+    const phonemeLogProbs = pPtr ? this.readF32(pPtr, phonemeFrames * phonemeVocab) : null;
+    this.ex.hama_free(wavPtr, N * 4);
+    if (tPtr) this.ex.hama_free(tPtr, nt * textVocab * 4);
+    if (pPtr) this.ex.hama_free(pPtr, np * phonemeVocab * 4);
+    this.ex.hama_free(otPtr, 8);
+    this.ex.hama_free(opPtr, 8);
+    return { textLogProbs, textFrames, textVocab, phonemeLogProbs, phonemeFrames, phonemeVocab };
   }
 }

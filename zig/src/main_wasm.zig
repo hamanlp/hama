@@ -9,6 +9,7 @@ const pkg = @import("pkg.zig");
 const Enc = @import("models/g2p_encoder.zig");
 const Dec = @import("models/g2p_decoder.zig");
 const Asr = @import("models/asr.zig");
+const AsrV4 = @import("models/asr_v4.zig");
 const P2g = @import("models/p2g.zig");
 
 const galloc = std.heap.wasm_allocator;
@@ -16,6 +17,7 @@ const galloc = std.heap.wasm_allocator;
 const EncoderHandle = struct { model: Enc.Encoder };
 const DecoderHandle = struct { model: Dec.Decoder };
 const AsrHandle = struct { model: Asr.Asr };
+const AsrV4Handle = struct { model: AsrV4.AsrV4 };
 const P2gHandle = struct { model: P2g.P2G };
 
 export fn hama_version() u32 {
@@ -152,4 +154,101 @@ export fn hama_p2g_greedy_align(h: u32, prefix_ids: u32, prefix_len: u32, max_ne
     defer arena.deinit();
     const n = handle.model.greedyCached(arena.allocator(), cslice(i64, prefix_ids, P), mn, eos, pad, slice(i64, out, mn), slice(i64, out_align, mn)) catch return -1;
     return @intCast(n);
+}
+
+// Explicit model handle destructors (prevents WASM heap leaks on model reload)
+export fn hama_encoder_free(h: u32) void {
+    if (h == 0) return;
+    const handle: *EncoderHandle = @ptrFromInt(@as(usize, h));
+    handle.model.deinit();
+    galloc.destroy(handle);
+}
+export fn hama_decoder_free(h: u32) void {
+    if (h == 0) return;
+    const handle: *DecoderHandle = @ptrFromInt(@as(usize, h));
+    handle.model.deinit();
+    galloc.destroy(handle);
+}
+export fn hama_asr_free(h: u32) void {
+    if (h == 0) return;
+    const handle: *AsrHandle = @ptrFromInt(@as(usize, h));
+    handle.model.deinit();
+    galloc.destroy(handle);
+}
+export fn hama_p2g_free(h: u32) void {
+    if (h == 0) return;
+    const handle: *P2gHandle = @ptrFromInt(@as(usize, h));
+    handle.model.deinit();
+    galloc.destroy(handle);
+}
+
+// ------------------------- Tiny-ASR v4 Dual-Head WASM ABI ------------------------- //
+
+export fn hama_asr_v4_load(data: u32, len: u32) u32 {
+    var p = pkg.parse(galloc, cslice(u8, data, len)) catch return 0;
+    defer p.deinit();
+    const h = galloc.create(AsrV4Handle) catch return 0;
+    h.model = AsrV4.AsrV4.init(galloc, &p) catch {
+        galloc.destroy(h);
+        return 0;
+    };
+    return @intCast(@intFromPtr(h));
+}
+
+export fn hama_asr_v4_free(h: u32) void {
+    if (h == 0) return;
+    const handle: *AsrV4Handle = @ptrFromInt(@as(usize, h));
+    handle.model.deinit();
+    galloc.destroy(handle);
+}
+
+export fn hama_asr_v4_text_vocab(h: u32) u32 {
+    const handle: *const AsrV4Handle = @ptrFromInt(@as(usize, h));
+    return @intCast(handle.model.spec.num_text_classes);
+}
+
+export fn hama_asr_v4_phoneme_vocab(h: u32) u32 {
+    const handle: *const AsrV4Handle = @ptrFromInt(@as(usize, h));
+    return @intCast(handle.model.spec.num_phoneme_classes);
+}
+
+export fn hama_asr_v4_num_text_frames(h: u32, n: u32) u32 {
+    const handle: *const AsrV4Handle = @ptrFromInt(@as(usize, h));
+    return @intCast(handle.model.spec.numTextFrames(n));
+}
+
+export fn hama_asr_v4_num_phoneme_frames(h: u32, n: u32) u32 {
+    const handle: *const AsrV4Handle = @ptrFromInt(@as(usize, h));
+    return @intCast(handle.model.spec.numPhonemeFrames(n));
+}
+
+export fn hama_asr_v4_run(
+    h: u32,
+    wav: u32,
+    n: u32,
+    text_log_probs: u32,
+    phoneme_log_probs: u32,
+    out_text_frames: u32,
+    out_phoneme_frames: u32,
+) i32 {
+    const handle: *const AsrV4Handle = @ptrFromInt(@as(usize, h));
+    const N: usize = n;
+    var arena = std.heap.ArenaAllocator.init(galloc);
+    defer arena.deinit();
+    const t_tx = handle.model.spec.numTextFrames(N);
+    const t_ph = handle.model.spec.numPhonemeFrames(N);
+    const out: AsrV4.AsrV4Out = .{
+        .text_log_probs = if (text_log_probs != 0) slice(f32, text_log_probs, t_tx * handle.model.spec.num_text_classes) else null,
+        .phoneme_log_probs = if (phoneme_log_probs != 0) slice(f32, phoneme_log_probs, t_ph * handle.model.spec.num_phoneme_classes) else null,
+    };
+    const lens = handle.model.forward(arena.allocator(), cslice(f32, wav, N), out) catch return -1;
+    if (out_text_frames != 0) {
+        const p: *i64 = @ptrFromInt(@as(usize, out_text_frames));
+        p.* = @intCast(lens.text_frames);
+    }
+    if (out_phoneme_frames != 0) {
+        const p: *i64 = @ptrFromInt(@as(usize, out_phoneme_frames));
+        p.* = @intCast(lens.phoneme_frames);
+    }
+    return 0;
 }

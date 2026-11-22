@@ -368,11 +368,31 @@ pub const Asr = struct {
     }
 };
 
+fn reflectIndex(idx: isize, n: usize) usize {
+    if (n <= 1) return 0;
+    const period: isize = @intCast(2 * (n - 1));
+    var r = @mod(idx, period);
+    if (r < 0) r += period;
+    const nm1: isize = @intCast(n - 1);
+    if (r > nm1) r = period - r;
+    return @intCast(r);
+}
+
 fn reflectPad(dst: []f32, src: []const f32, pad: usize) void {
     const n = src.len;
-    for (0..pad) |i| dst[i] = src[pad - i];
+    if (n == 0) {
+        @memset(dst, 0);
+        return;
+    }
+    for (0..pad) |i| {
+        const idx: isize = @as(isize, @intCast(i)) - @as(isize, @intCast(pad));
+        dst[i] = src[reflectIndex(idx, n)];
+    }
     @memcpy(dst[pad .. pad + n], src);
-    for (0..pad) |j| dst[pad + n + j] = src[n - 2 - j];
+    for (0..pad) |j| {
+        const idx: isize = @as(isize, @intCast(n + j));
+        dst[pad + n + j] = src[reflectIndex(idx, n)];
+    }
 }
 
 const t_ = std.testing;
