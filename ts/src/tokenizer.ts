@@ -1,5 +1,5 @@
 import { splitTextToJamo, JamoSequence } from "./jamo.js";
-import vocabData from "./assets/g2p_vocab.json";
+import vocabData from "./assets/g2p_vocab.json" with { type: "json" };
 
 export interface Vocabulary {
   encoder: string[];

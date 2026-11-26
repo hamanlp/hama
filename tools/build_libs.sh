@@ -16,6 +16,7 @@ build() {
   ( cd "$ZIG_DIR" && zig build -Dtarget="$target" -Doptimize="$OPT" -p "zig-out/$platdir" )
   mkdir -p "$LIBS/$platdir"
   cp "$ZIG_DIR/zig-out/$platdir/lib/"*"${libname##*.}" "$LIBS/$platdir/$libname" 2>/dev/null \
+    || cp "$ZIG_DIR/zig-out/$platdir/bin/$libname" "$LIBS/$platdir/$libname" 2>/dev/null \
     || cp "$ZIG_DIR/zig-out/$platdir/lib/$libname" "$LIBS/$platdir/$libname"
 }
 
@@ -25,6 +26,7 @@ build aarch64-macos             darwin-arm64    libhama.dylib
 build x86_64-macos              darwin-x86_64   libhama.dylib
 build x86_64-linux-gnu.2.17     linux-x86_64    libhama.so
 build aarch64-linux-gnu.2.17    linux-aarch64   libhama.so
+build x86_64-windows-gnu        windows-x86_64  hama.dll
 
 echo "done. staged libs:"
-find "$LIBS" -type f -name 'libhama.*' | sed "s#$ROOT/##"
+find "$LIBS" -type f \( -name 'libhama.*' -o -name 'hama.dll' \) | sed "s#$ROOT/##"

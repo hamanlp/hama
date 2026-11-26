@@ -30,9 +30,11 @@ pub const Tensor = struct {
     dims: []const u32,
     bytes: []const u8,
 
-    pub fn numel(self: Tensor) usize {
+    pub fn numel(self: Tensor) !usize {
         var n: usize = 1;
-        for (self.dims) |d| n *= d;
+        for (self.dims) |d| {
+            n = std.math.mul(usize, n, @as(usize, d)) catch return error.Overflow;
+        }
         return n;
     }
 };
@@ -66,7 +68,13 @@ pub const Package = struct {
     /// symmetric i8 tensor (with companion `<name>.__scale` f32 vector).
     pub fn getF32(self: *const Package, allocator: std.mem.Allocator, name: []const u8) ![]f32 {
         const t = try self.must(name);
-        const n = t.numel();
+        const n = try t.numel();
+        switch (t.dtype) {
+            .f32 => if (t.bytes.len < (std.math.mul(usize, n, 4) catch return error.Overflow)) return error.Truncated,
+            .f16 => if (t.bytes.len < (std.math.mul(usize, n, 2) catch return error.Overflow)) return error.Truncated,
+            .i8 => if (t.bytes.len < n) return error.Truncated,
+            else => return error.NotFloatTensor,
+        }
         const out = try allocator.alloc(f32, n);
         errdefer allocator.free(out);
         switch (t.dtype) {
@@ -103,7 +111,7 @@ pub const Package = struct {
                     }
                 }
             },
-            else => return error.NotFloatTensor,
+            else => unreachable,
         }
         return out;
     }
@@ -116,7 +124,9 @@ pub const Package = struct {
     pub fn getI64(self: *const Package, allocator: std.mem.Allocator, name: []const u8) ![]i64 {
         const t = try self.must(name);
         if (t.dtype != .i64) return error.NotI64Tensor;
-        const n = t.numel();
+        const n = try t.numel();
+        const needed = std.math.mul(usize, n, 8) catch return error.Overflow;
+        if (t.bytes.len < needed) return error.Truncated;
         const out = try allocator.alloc(i64, n);
         errdefer allocator.free(out);
         var i: usize = 0;
@@ -167,6 +177,7 @@ pub fn parse(allocator: std.mem.Allocator, bytes: []const u8) !Package {
         cur += 2;
         const name = bytes[cur .. cur + name_len];
         cur += name_len;
+        if (bytes[cur] > 5) return error.UnsupportedDType;
         const dtype: DType = @enumFromInt(bytes[cur]);
         const rank = bytes[cur + 1];
         cur += 2;
@@ -177,12 +188,13 @@ pub fn parse(allocator: std.mem.Allocator, bytes: []const u8) !Package {
             cur += 4;
         }
         dims_cursor += rank;
-        const offset: usize = @intCast(std.mem.readInt(u64, bytes[cur..][0..8], .little));
+        const offset = std.math.cast(usize, std.mem.readInt(u64, bytes[cur..][0..8], .little)) orelse return error.Overflow;
         cur += 8;
-        const nbytes: usize = @intCast(std.mem.readInt(u64, bytes[cur..][0..8], .little));
+        const nbytes = std.math.cast(usize, std.mem.readInt(u64, bytes[cur..][0..8], .little)) orelse return error.Overflow;
         cur += 8;
-        const begin = data_start + offset;
-        if (begin + nbytes > bytes.len) return error.Truncated;
+        const begin = std.math.add(usize, data_start, offset) catch return error.Overflow;
+        const end = std.math.add(usize, begin, nbytes) catch return error.Overflow;
+        if (end > bytes.len) return error.Truncated;
         tensors[ti] = .{
             .name = name,
             .dtype = dtype,

@@ -1,6 +1,7 @@
 import fs from "node:fs";
 
-import vocabData from "./assets/g2p_vocab.json";
+import vocabData from "./assets/g2p_vocab.json" with { type: "json" };
+import { clampUnit, readWavBytes, resampleSinc, toFloat32Mono } from "./audio.js";
 import { ASR_OUTPUT_FRAME_SAMPLES, ctcPhonemeSpans, type PhonemeSpan } from "./ctc.js";
 import { ASR_VOCAB, HamaEngine } from "./engine.js";
 import { loadWasm, resolveModelBytes } from "./engine.node.js";
@@ -39,7 +40,14 @@ export interface CTCDecodeOptions {
 
 let asrEnginePromise: Promise<HamaEngine> | null = null;
 const getAsrEngine = (): Promise<HamaEngine> => {
-  if (asrEnginePromise == null) asrEnginePromise = loadWasm().then((w) => HamaEngine.fromBytes(w));
+  if (asrEnginePromise == null) {
+    asrEnginePromise = loadWasm()
+      .then((w) => HamaEngine.fromBytes(w))
+      .catch((err) => {
+        asrEnginePromise = null;
+        throw err;
+      });
+  }
   return asrEnginePromise;
 };
 
@@ -164,7 +172,7 @@ export class ASRNodeModel {
     const resampled =
       sampleRate === this.sampleRate
         ? mono
-        : resampleLinear(mono, sampleRate, this.sampleRate);
+        : resampleSinc(mono, sampleRate, this.sampleRate);
     const { logProbs, T, outLength } = this.engine.asrRun(this.handle, resampled);
     const numFrames = Math.max(0, Math.min(outLength, T));
     const frameTokenIds = this.argmaxFrames(logProbs, numFrames);
@@ -219,152 +227,7 @@ export class ASRNodeModel {
 
 const readWavMono = (wavPath: string): { waveform: Float32Array; sampleRate: number } => {
   const buf = fs.readFileSync(wavPath);
-  if (buf.length < 44) {
-    throw new Error(`Invalid WAV file: too short (${wavPath})`);
-  }
-
-  const riff = buf.toString("ascii", 0, 4);
-  const wave = buf.toString("ascii", 8, 12);
-  if (riff !== "RIFF" || wave !== "WAVE") {
-    throw new Error(`Invalid WAV header: expected RIFF/WAVE (${wavPath})`);
-  }
-
-  let offset = 12;
-  let format = 0;
-  let channels = 0;
-  let sampleRate = 0;
-  let bitsPerSample = 0;
-  let dataOffset = -1;
-  let dataSize = 0;
-
-  while (offset + 8 <= buf.length) {
-    const chunkId = buf.toString("ascii", offset, offset + 4);
-    const chunkSize = buf.readUInt32LE(offset + 4);
-    const chunkDataOffset = offset + 8;
-    const next = chunkDataOffset + chunkSize + (chunkSize % 2);
-
-    if (chunkId === "fmt " && chunkSize >= 16) {
-      format = buf.readUInt16LE(chunkDataOffset);
-      channels = buf.readUInt16LE(chunkDataOffset + 2);
-      sampleRate = buf.readUInt32LE(chunkDataOffset + 4);
-      bitsPerSample = buf.readUInt16LE(chunkDataOffset + 14);
-    } else if (chunkId === "data") {
-      dataOffset = chunkDataOffset;
-      dataSize = chunkSize;
-      break;
-    }
-    offset = next;
-  }
-
-  if (dataOffset < 0 || dataSize <= 0) {
-    throw new Error(`Invalid WAV: missing data chunk (${wavPath})`);
-  }
-  if (channels <= 0 || sampleRate <= 0) {
-    throw new Error(`Invalid WAV: malformed fmt chunk (${wavPath})`);
-  }
-
-  let samplesPerChannel = 0;
-  let interleaved: Float32Array;
-
-  if (format === 1) {
-    if (bitsPerSample === 8) {
-      samplesPerChannel = Math.floor(dataSize / channels);
-      interleaved = new Float32Array(samplesPerChannel * channels);
-      for (let i = 0; i < interleaved.length; i++) {
-        const v = buf.readUInt8(dataOffset + i);
-        interleaved[i] = (v - 128) / 128;
-      }
-    } else if (bitsPerSample === 16) {
-      const bytesPerSample = 2;
-      samplesPerChannel = Math.floor(dataSize / (channels * bytesPerSample));
-      interleaved = new Float32Array(samplesPerChannel * channels);
-      for (let i = 0; i < interleaved.length; i++) {
-        const v = buf.readInt16LE(dataOffset + i * bytesPerSample);
-        interleaved[i] = v / 32768;
-      }
-    } else if (bitsPerSample === 24) {
-      const bytesPerSample = 3;
-      samplesPerChannel = Math.floor(dataSize / (channels * bytesPerSample));
-      interleaved = new Float32Array(samplesPerChannel * channels);
-      for (let i = 0; i < interleaved.length; i++) {
-        const p = dataOffset + i * bytesPerSample;
-        let v = buf[p] | (buf[p + 1] << 8) | (buf[p + 2] << 16);
-        if (v & 0x800000) v -= 0x1000000;
-        interleaved[i] = v / 8388608;
-      }
-    } else if (bitsPerSample === 32) {
-      const bytesPerSample = 4;
-      samplesPerChannel = Math.floor(dataSize / (channels * bytesPerSample));
-      interleaved = new Float32Array(samplesPerChannel * channels);
-      for (let i = 0; i < interleaved.length; i++) {
-        const v = buf.readInt32LE(dataOffset + i * bytesPerSample);
-        interleaved[i] = v / 2147483648;
-      }
-    } else {
-      throw new Error(`Unsupported PCM WAV bits_per_sample=${bitsPerSample}`);
-    }
-  } else if (format === 3 && bitsPerSample === 32) {
-    const bytesPerSample = 4;
-    samplesPerChannel = Math.floor(dataSize / (channels * bytesPerSample));
-    interleaved = new Float32Array(samplesPerChannel * channels);
-    for (let i = 0; i < interleaved.length; i++) {
-      interleaved[i] = buf.readFloatLE(dataOffset + i * bytesPerSample);
-    }
-  } else {
-    throw new Error(`Unsupported WAV format=${format} bits_per_sample=${bitsPerSample}`);
-  }
-
-  if (channels === 1) {
-    return { waveform: clampUnit(interleaved), sampleRate };
-  }
-
-  const mono = new Float32Array(samplesPerChannel);
-  for (let i = 0; i < samplesPerChannel; i++) {
-    let acc = 0;
-    for (let ch = 0; ch < channels; ch++) {
-      acc += interleaved[i * channels + ch];
-    }
-    mono[i] = acc / channels;
-  }
-  return { waveform: clampUnit(mono), sampleRate };
+  return readWavBytes(new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength));
 };
 
-const toFloat32Mono = (waveform: readonly number[] | Float32Array): Float32Array => {
-  if (waveform instanceof Float32Array) {
-    return clampUnit(waveform);
-  }
-  if (!Array.isArray(waveform)) {
-    throw new Error("waveform must be Float32Array or number[]");
-  }
-  const out = new Float32Array(waveform.length);
-  for (let i = 0; i < waveform.length; i++) {
-    out[i] = Number(waveform[i]);
-  }
-  return clampUnit(out);
-};
-
-const clampUnit = (arr: Float32Array): Float32Array => {
-  const out = new Float32Array(arr.length);
-  for (let i = 0; i < arr.length; i++) {
-    const v = arr[i];
-    out[i] = v < -1 ? -1 : v > 1 ? 1 : v;
-  }
-  return out;
-};
-
-const resampleLinear = (waveform: Float32Array, srcRate: number, dstRate: number): Float32Array => {
-  if (srcRate === dstRate) return waveform;
-  if (waveform.length === 0) return waveform;
-  const duration = (waveform.length - 1) / srcRate;
-  const dstLen = Math.max(1, Math.round(duration * dstRate) + 1);
-  const out = new Float32Array(dstLen);
-  for (let i = 0; i < dstLen; i++) {
-    const t = i / dstRate;
-    const srcPos = t * srcRate;
-    const i0 = Math.floor(srcPos);
-    const i1 = Math.min(waveform.length - 1, i0 + 1);
-    const a = srcPos - i0;
-    out[i] = waveform[i0] * (1 - a) + waveform[i1] * a;
-  }
-  return out;
-};
+export { readWavBytes };

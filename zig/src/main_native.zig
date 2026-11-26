@@ -31,6 +31,7 @@ fn loadEncoder(data: [*]const u8, len: usize) !*EncoderHandle {
     var p = try pkg.parse(galloc, data[0..len]);
     defer p.deinit();
     const h = try galloc.create(EncoderHandle);
+    errdefer galloc.destroy(h);
     h.model = try Enc.Encoder.init(galloc, &p);
     return h;
 }
@@ -75,6 +76,7 @@ fn loadDecoder(data: [*]const u8, len: usize) !*DecoderHandle {
     var p = try pkg.parse(galloc, data[0..len]);
     defer p.deinit();
     const h = try galloc.create(DecoderHandle);
+    errdefer galloc.destroy(h);
     h.model = try Dec.Decoder.init(galloc, &p);
     return h;
 }
@@ -132,6 +134,7 @@ fn loadAsr(data: [*]const u8, len: usize) !*AsrHandle {
     var p = try pkg.parse(galloc, data[0..len]);
     defer p.deinit();
     const h = try galloc.create(AsrHandle);
+    errdefer galloc.destroy(h);
     h.model = try Asr.Asr.init(galloc, &p);
     return h;
 }
@@ -148,16 +151,19 @@ export fn hama_asr_free(h: ?*AsrHandle) void {
 }
 
 export fn hama_asr_num_frames(n: i64) i64 {
+    if (n < 0) return 0;
     const stft = @min(@as(usize, @intCast(n)) / Asr.HOP + 1, Asr.MAX_FRAMES);
     return @intCast((stft - 1) / 2 + 1);
 }
 
-export fn hama_asr_run(h: *AsrHandle, wav: [*]const f32, n: i64, log_probs: [*]f32, out_length: *i64) i64 {
+export fn hama_asr_run(h: *AsrHandle, wav: ?[*]const f32, n: i64, log_probs: [*]f32, out_length: *i64) i64 {
+    if (n < 0) return -1;
     const N: usize = @intCast(n);
     var arena = std.heap.ArenaAllocator.init(galloc);
     defer arena.deinit();
     const T = h.model.numFrames(N);
-    const got = h.model.forward(arena.allocator(), wav[0..N], log_probs[0 .. T * Asr.VOCAB]) catch return -1;
+    const wav_slice: []const f32 = if (N == 0 or wav == null) &.{} else wav.?[0..N];
+    const got = h.model.forward(arena.allocator(), wav_slice, log_probs[0 .. T * Asr.VOCAB]) catch return -1;
     out_length.* = @intCast(got);
     return @intCast(got);
 }
@@ -166,6 +172,7 @@ fn loadP2g(data: [*]const u8, len: usize) !*P2gHandle {
     var p = try pkg.parse(galloc, data[0..len]);
     defer p.deinit();
     const h = try galloc.create(P2gHandle);
+    errdefer galloc.destroy(h);
     h.model = try P2g.P2G.init(galloc, &p);
     return h;
 }
@@ -252,32 +259,49 @@ export fn hama_asr_v4_phoneme_vocab(h: *const AsrV4Handle) i64 {
 }
 
 export fn hama_asr_v4_num_text_frames(h: *const AsrV4Handle, n: i64) i64 {
-    return @intCast(h.model.spec.numTextFrames(@intCast(n)));
+    if (n < 0) return 0;
+    return @intCast(h.model.numTextFrames(@intCast(n)));
 }
 
 export fn hama_asr_v4_num_phoneme_frames(h: *const AsrV4Handle, n: i64) i64 {
-    return @intCast(h.model.spec.numPhonemeFrames(@intCast(n)));
+    if (n < 0) return 0;
+    return @intCast(h.model.numPhonemeFrames(@intCast(n)));
+}
+
+export fn hama_asr_v4_subsample_factor(h: *const AsrV4Handle) i64 {
+    return @intCast(h.model.spec.subsampleFactor());
+}
+
+export fn hama_asr_v4_meta_ptr(h: *const AsrV4Handle) ?[*]const u8 {
+    if (h.model.meta_json.len == 0) return null;
+    return h.model.meta_json.ptr;
+}
+
+export fn hama_asr_v4_meta_len(h: *const AsrV4Handle) usize {
+    return h.model.meta_json.len;
 }
 
 export fn hama_asr_v4_run(
     h: *const AsrV4Handle,
-    wav: [*]const f32,
+    wav: ?[*]const f32,
     n: i64,
     text_log_probs: ?[*]f32,
     phoneme_log_probs: ?[*]f32,
     out_text_frames: ?*i64,
     out_phoneme_frames: ?*i64,
 ) i32 {
+    if (n < 0) return -1;
     const N: usize = @intCast(n);
     var arena = std.heap.ArenaAllocator.init(galloc);
     defer arena.deinit();
-    const t_tx = h.model.spec.numTextFrames(N);
-    const t_ph = h.model.spec.numPhonemeFrames(N);
+    const t_tx = h.model.numTextFrames(N);
+    const t_ph = h.model.numPhonemeFrames(N);
     const out: AsrV4.AsrV4Out = .{
-        .text_log_probs = if (text_log_probs) |ptr| ptr[0 .. t_tx * h.model.spec.num_text_classes] else null,
-        .phoneme_log_probs = if (phoneme_log_probs) |ptr| ptr[0 .. t_ph * h.model.spec.num_phoneme_classes] else null,
+        .text_log_probs = if (text_log_probs != null and t_tx > 0) text_log_probs.?[0 .. t_tx * h.model.spec.num_text_classes] else null,
+        .phoneme_log_probs = if (phoneme_log_probs != null and t_ph > 0) phoneme_log_probs.?[0 .. t_ph * h.model.spec.num_phoneme_classes] else null,
     };
-    const lens = h.model.forward(arena.allocator(), wav[0..N], out) catch return -1;
+    const wav_slice: []const f32 = if (N == 0 or wav == null) &.{} else wav.?[0..N];
+    const lens = h.model.forward(arena.allocator(), wav_slice, out) catch return -1;
     if (out_text_frames) |p| p.* = @intCast(lens.text_frames);
     if (out_phoneme_frames) |p| p.* = @intCast(lens.phoneme_frames);
     return 0;

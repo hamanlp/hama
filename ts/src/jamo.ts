@@ -76,6 +76,8 @@ export const joinJamoTokens = (tokens: string[]): string => {
   const flush = () => {
     if (initial !== null && medial !== null) {
       result.push(composeSyllable(initial, medial, final));
+    } else if (medial !== null) {
+      result.push(String.fromCodePoint(V_BASE + medial));
     }
     initial = null;
     medial = null;
@@ -83,6 +85,11 @@ export const joinJamoTokens = (tokens: string[]): string => {
   };
 
   tokens.forEach((token) => {
+    if (!token || Array.from(token).length !== 1) {
+      flush();
+      if (token) result.push(token);
+      return;
+    }
     const code = token.codePointAt(0)!;
     if (code >= L_BASE && code < L_BASE + L_COUNT) {
       if (initial !== null || medial !== null) {
@@ -91,7 +98,10 @@ export const joinJamoTokens = (tokens: string[]): string => {
       initial = code - L_BASE;
     } else if (code >= V_BASE && code < V_BASE + V_COUNT) {
       if (initial === null) initial = FILLER_INITIAL - L_BASE;
-      if (medial !== null) flush();
+      if (medial !== null) {
+        flush();
+        initial = FILLER_INITIAL - L_BASE;
+      }
       medial = code - V_BASE;
     } else if (code > T_BASE && code <= T_BASE + T_COUNT) {
       if (initial === null || medial === null) {

@@ -26,7 +26,7 @@ dependencies = [
 ]
 
 [project.urls]
-Homepage = "https://hamalnp.org"
+Homepage = "https://hamanlp.org"
 Repository = "https://github.com/hamanlp/hama"
 Issues = "https://github.com/hamanlp/hama/issues"
 
@@ -58,6 +58,7 @@ where = ["src"]
 [tool.setuptools.package-data]
 # Ship the converted `.hama` weight packages, vocab, and the prebuilt native
 # engine libraries (one per platform under _libs/<platform>/).
+"hama" = ["py.typed"]
 "hama.assets" = ["*.hama", "*.json"]
 "hama._libs" = ["*/libhama.*", "*/hama.dll"]
 

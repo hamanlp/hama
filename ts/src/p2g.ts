@@ -1,6 +1,6 @@
 // Phoneme-to-grapheme (P2G) inference for Node/Bun, run by the WASM engine.
 
-import vocabData from "./assets/p2g_vocab.json";
+import vocabData from "./assets/p2g_vocab.json" with { type: "json" };
 import { HamaEngine } from "./engine.js";
 import { loadWasm, resolveModelBytes } from "./engine.node.js";
 import { decodeP2GOutput, normalizePhonemeTokens, type P2GAlignment } from "./p2g-text.js";

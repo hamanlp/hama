@@ -18,6 +18,8 @@ FILLER_INITIAL = chr(0x110B)  # ᄋ
 
 
 def is_hangul_syllable(ch: str) -> bool:
+    if len(ch) != 1:
+        return False
     code = ord(ch)
     return S_BASE <= code < S_BASE + S_COUNT
 
@@ -84,6 +86,11 @@ def join_jamo_tokens(tokens: Sequence[str]) -> str:
         current_final = 0
 
     for token in tokens:
+        if len(token) != 1:
+            flush()
+            if token:
+                result.append(token)
+            continue
         code = ord(token)
         if L_BASE <= code < L_BASE + L_COUNT:
             if current_initial is not None or current_medial is not None:

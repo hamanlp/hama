@@ -296,7 +296,7 @@ Key behavior:
 - replace mode uses weighted interval scheduling by default so a longer or
   slightly earlier candidate does not automatically win
 
-Release notes live in [`CHANGELOG.md`](/Users/seongmin/hama/CHANGELOG.md).
+Release notes live in [`CHANGELOG.md`](CHANGELOG.md).
 
 ## Phoneme-to-grapheme (P2G)
 

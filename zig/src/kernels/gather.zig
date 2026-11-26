@@ -5,10 +5,10 @@ const std = @import("std");
 /// out[i, :] = table[ids[i], :]  for i in 0..n. out.len == n*dim.
 pub fn embed(out: []f32, table: []const f32, ids: []const i64, dim: usize) void {
     std.debug.assert(out.len == ids.len * dim);
+    if (dim == 0 or table.len < dim) return;
     const vocab = table.len / dim;
     for (ids, 0..) |id, i| {
-        const idx: usize = @intCast(id);
-        std.debug.assert(idx < vocab);
+        const idx: usize = if (id < 0) 0 else @min(@as(usize, @intCast(id)), vocab - 1);
         @memcpy(out[i * dim ..][0..dim], table[idx * dim ..][0..dim]);
     }
 }

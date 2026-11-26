@@ -3,8 +3,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from importlib import resources
 from pathlib import Path
+import struct
 from typing import Iterable, List, Sequence
-import wave
 
 import numpy as np
 
@@ -62,65 +62,132 @@ def _read_asr_hama_bytes(path_like) -> bytes:
 
 
 def _to_float32_mono(waveform: np.ndarray) -> np.ndarray:
+    if hasattr(waveform, "detach") and hasattr(waveform, "cpu"):
+        waveform = waveform.detach().cpu().numpy()
     arr = np.asarray(waveform)
     if arr.ndim == 2:
-        arr = arr.mean(axis=1)
+        # Handle both channels-first (C, N) from torchaudio/librosa and channels-last (N, C)
+        if arr.shape[0] <= 8 < arr.shape[1]:
+            arr = arr.mean(axis=0)
+        else:
+            arr = arr.mean(axis=1)
     if arr.ndim != 1:
-        raise ValueError("waveform must be rank-1 (mono) or rank-2 (time, channels)")
+        raise ValueError("waveform must be rank-1 (mono) or rank-2 (channels/time)")
 
-    if np.issubdtype(arr.dtype, np.integer):
+    if arr.dtype == np.uint8:
+        arr = (arr.astype(np.float32) - 128.0) / 128.0
+    elif np.issubdtype(arr.dtype, np.integer):
         info = np.iinfo(arr.dtype)
         denom = max(abs(info.min), info.max)
         arr = arr.astype(np.float32) / float(denom)
     else:
         arr = arr.astype(np.float32)
+    arr = np.nan_to_num(arr, nan=0.0, posinf=1.0, neginf=-1.0)
     return np.clip(arr, -1.0, 1.0)
 
 
-def read_wav_mono(path: str | Path) -> tuple[np.ndarray, int]:
-    with wave.open(str(path), "rb") as rf:
-        sample_rate = int(rf.getframerate())
-        n_channels = int(rf.getnchannels())
-        sample_width = int(rf.getsampwidth())
-        n_frames = int(rf.getnframes())
-        raw = rf.readframes(n_frames)
+def read_wav_bytes(buf: bytes | memoryview) -> tuple[np.ndarray, int]:
+    """Parse RIFF/WAVE bytes (PCM 8/16/24/32, IEEE float 32/64, and WAVE_FORMAT_EXTENSIBLE)."""
+    mv = memoryview(buf)
+    if len(mv) < 44 or bytes(mv[0:4]) != b"RIFF" or bytes(mv[8:12]) != b"WAVE":
+        raise ValueError("Invalid WAV header: expected RIFF/WAVE")
 
-    if sample_width == 1:
-        data = np.frombuffer(raw, dtype=np.uint8).astype(np.float32)
-        data = (data - 128.0) / 128.0
-    elif sample_width == 2:
-        data = np.frombuffer(raw, dtype="<i2").astype(np.float32) / 32768.0
-    elif sample_width == 3:
-        bytes_arr = np.frombuffer(raw, dtype=np.uint8).reshape(-1, 3)
-        signed = (
-            bytes_arr[:, 0].astype(np.int32)
-            | (bytes_arr[:, 1].astype(np.int32) << 8)
-            | (bytes_arr[:, 2].astype(np.int32) << 16)
-        )
-        sign_bit = 1 << 23
-        signed = np.where(signed & sign_bit, signed - (1 << 24), signed)
-        data = signed.astype(np.float32) / float(1 << 23)
-    elif sample_width == 4:
-        data = np.frombuffer(raw, dtype="<i4").astype(np.float32) / float(1 << 31)
+    offset = 12
+    fmt_tag = 0
+    channels = 0
+    sample_rate = 0
+    bits_per_sample = 0
+    data_offset = -1
+    data_size = 0
+
+    while offset + 8 <= len(mv):
+        chunk_id = bytes(mv[offset : offset + 4])
+        chunk_size = struct.unpack_from("<I", mv, offset + 4)[0]
+        chunk_data = offset + 8
+        if chunk_id == b"fmt " and chunk_size >= 16 and chunk_data + 16 <= len(mv):
+            fmt_tag, channels, sample_rate, _, _, bits_per_sample = struct.unpack_from("<HHIIHH", mv, chunk_data)
+            if fmt_tag == 0xFFFE and chunk_size >= 40 and chunk_data + 26 <= len(mv):
+                fmt_tag = struct.unpack_from("<H", mv, chunk_data + 24)[0]
+        elif chunk_id == b"data":
+            data_offset = chunk_data
+            data_size = min(chunk_size, len(mv) - chunk_data)
+            break
+        offset = chunk_data + chunk_size + (chunk_size & 1)
+
+    if data_offset < 0 or channels <= 0 or sample_rate <= 0:
+        raise ValueError("Invalid WAV file: missing fmt or data chunk")
+    if data_size <= 0:
+        return np.zeros((0,), dtype=np.float32), sample_rate
+
+    raw = mv[data_offset : data_offset + data_size]
+    if fmt_tag == 1:  # PCM
+        if bits_per_sample == 8:
+            data = (np.frombuffer(raw, dtype=np.uint8).astype(np.float32) - 128.0) / 128.0
+        elif bits_per_sample == 16:
+            n = (len(raw) // 2) * 2
+            data = np.frombuffer(raw[:n], dtype="<i2").astype(np.float32) / 32768.0
+        elif bits_per_sample == 24:
+            n = (len(raw) // 3) * 3
+            b3 = np.frombuffer(raw[:n], dtype=np.uint8).reshape(-1, 3)
+            signed = b3[:, 0].astype(np.int32) | (b3[:, 1].astype(np.int32) << 8) | (b3[:, 2].astype(np.int32) << 16)
+            signed = np.where(signed & (1 << 23), signed - (1 << 24), signed)
+            data = signed.astype(np.float32) / float(1 << 23)
+        elif bits_per_sample == 32:
+            n = (len(raw) // 4) * 4
+            data = np.frombuffer(raw[:n], dtype="<i4").astype(np.float32) / float(1 << 31)
+        else:
+            raise ValueError(f"Unsupported PCM WAV bit depth: {bits_per_sample}")
+    elif fmt_tag == 3:  # IEEE Float
+        if bits_per_sample == 32:
+            n = (len(raw) // 4) * 4
+            data = np.frombuffer(raw[:n], dtype="<f4").astype(np.float32)
+        elif bits_per_sample == 64:
+            n = (len(raw) // 8) * 8
+            data = np.frombuffer(raw[:n], dtype="<f8").astype(np.float32)
+        else:
+            raise ValueError(f"Unsupported IEEE Float WAV bit depth: {bits_per_sample}")
     else:
-        raise ValueError(f"Unsupported WAV sample width: {sample_width} bytes")
+        raise ValueError(f"Unsupported WAV format tag: {fmt_tag}")
 
-    if n_channels > 1:
-        data = data.reshape(-1, n_channels).mean(axis=1)
-    return np.clip(data.astype(np.float32), -1.0, 1.0), sample_rate
+    if channels > 1:
+        frames = len(data) // channels
+        data = data[: frames * channels].reshape(frames, channels).mean(axis=1)
+    data = np.nan_to_num(data, nan=0.0, posinf=1.0, neginf=-1.0)
+    return np.clip(data.astype(np.float32, copy=False), -1.0, 1.0), sample_rate
+
+
+def read_wav_mono(path: str | Path) -> tuple[np.ndarray, int]:
+    return read_wav_bytes(Path(path).read_bytes())
+
+
+def _resample_bandlimited(waveform: np.ndarray, src_sr: int, dst_sr: int) -> np.ndarray:
+    """Zero-dependency anti-aliased FFT bandlimited resampler (prevents >8kHz sibilant aliasing)."""
+    if src_sr <= 0 or dst_sr <= 0:
+        raise ValueError(f"Sample rates must be positive (got {src_sr} -> {dst_sr})")
+    if src_sr == dst_sr or waveform.size == 0:
+        return waveform.astype(np.float32, copy=False)
+    src = np.asarray(waveform, dtype=np.float32)
+    n_in = src.shape[0]
+    if n_in == 1:
+        n_out = max(1, int(round(float(dst_sr) / float(src_sr))))
+        return np.full((n_out,), float(src[0]), dtype=np.float32)
+    n_out = max(1, int(round((n_in - 1) * float(dst_sr) / float(src_sr))) + 1)
+    spec = np.fft.rfft(src)
+    out_bins = n_out // 2 + 1
+    new_spec = np.zeros((out_bins,), dtype=spec.dtype)
+    keep = min(spec.shape[0], out_bins)
+    new_spec[:keep] = spec[:keep]
+    # Smooth cosine roll-off near Nyquist on downsampling to suppress ringing
+    if out_bins < spec.shape[0] and keep > 8:
+        taper = max(4, min(32, keep // 20))
+        win = 0.5 * (1.0 + np.cos(np.linspace(0.0, np.pi, taper, dtype=np.float32)))
+        new_spec[keep - taper : keep] *= win
+    out = np.fft.irfft(new_spec, n=n_out) * (float(n_out) / float(n_in))
+    return np.clip(out.astype(np.float32), -1.0, 1.0)
 
 
 def _resample_linear(waveform: np.ndarray, src_sr: int, dst_sr: int) -> np.ndarray:
-    if src_sr == dst_sr:
-        return waveform.astype(np.float32, copy=False)
-    if waveform.size == 0:
-        return waveform.astype(np.float32, copy=False)
-    src = np.asarray(waveform, dtype=np.float32)
-    duration = (len(src) - 1) / float(src_sr)
-    dst_len = max(1, int(round(duration * dst_sr)) + 1)
-    src_t = np.linspace(0.0, duration, num=len(src), endpoint=True, dtype=np.float64)
-    dst_t = np.linspace(0.0, duration, num=dst_len, endpoint=True, dtype=np.float64)
-    return np.interp(dst_t, src_t, src).astype(np.float32)
+    return _resample_bandlimited(waveform, src_sr, dst_sr)
 
 
 def _ctc_collapse(
@@ -237,8 +304,8 @@ def ctc_phoneme_spans(
 class ASRModel:
     def __init__(
         self,
-        model_path: Path | None = None,
-        vocab_path: Path | None = None,
+        model_path: str | Path | None = None,
+        vocab_path: str | Path | None = None,
         decode: ASRDecodeConfig | None = None,
         providers: Sequence[str] | None = None,
         model_sample_rate: int = 16000,
@@ -271,6 +338,16 @@ class ASRModel:
         )
         self._log_probs_output_name = _resolve_name(output_names, "log_probs")
         self._out_lengths_output_name = _resolve_name(output_names, "out_lengths")
+
+    def close(self) -> None:
+        if getattr(self, "session", None) is not None:
+            self.session.close()
+
+    def __enter__(self) -> "ASRModel":
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.close()
 
     @property
     def input_format(self) -> str:

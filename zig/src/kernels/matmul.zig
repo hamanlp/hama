@@ -22,6 +22,20 @@ pub inline fn dot(a: []const f32, b: []const f32, n: usize) f32 {
     return s;
 }
 
+/// Vectorized `dst[0..n] += alpha * src[0..n]` (critical under WASM ReleaseSmall).
+pub inline fn axpy(dst: []f32, alpha: f32, src: []const f32, n: usize) void {
+    const W = 8;
+    const Vec = @Vector(W, f32);
+    const av: Vec = @splat(alpha);
+    var p: usize = 0;
+    while (p + W <= n) : (p += W) {
+        const dv: Vec = dst[p..][0..W].*;
+        const sv: Vec = src[p..][0..W].*;
+        dst[p..][0..W].* = dv + av * sv;
+    }
+    while (p < n) : (p += 1) dst[p] += alpha * src[p];
+}
+
 /// C[m,n] = A[m,k] @ B[k,n]  (all row-major). out.len == m*n.
 pub fn matmul(out: []f32, a: []const f32, b: []const f32, m: usize, k: usize, n: usize) void {
     std.debug.assert(a.len == m * k and b.len == k * n and out.len == m * n);
@@ -32,10 +46,7 @@ pub fn matmul(out: []f32, a: []const f32, b: []const f32, m: usize, k: usize, n:
         @memset(crow, 0);
         var p: usize = 0;
         while (p < k) : (p += 1) {
-            const av = arow[p];
-            const brow = b[p * n ..][0..n];
-            var j: usize = 0;
-            while (j < n) : (j += 1) crow[j] += av * brow[j];
+            axpy(crow, arow[p], b[p * n ..][0..n], n);
         }
     }
 }

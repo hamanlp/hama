@@ -96,6 +96,7 @@ const MetaJson = struct {
         stem_type: []const u8 = "dw_conv2d_8x",
         pos_enc: []const u8 = "rope",
         swiglu: bool = false,
+        multiscale_unet: bool = false,
         num_text_classes: usize = 1025,
         num_phoneme_classes: usize = 45,
         interctc_layers: []const usize = &.{},
@@ -180,6 +181,7 @@ pub const AsrV4Lens = struct {
 pub const AsrV4 = struct {
     alloc: std.mem.Allocator,
     spec: Spec,
+    meta_json: []u8,
     stft_re: []f32, // [201, 400] (procedurally generated!)
     stft_im: []f32, // [201, 400]
     mel_fb_t: []f32, // [n_mels, 201] (row-major [n_mels, N_FREQ] for SIMD k_mm.linear!)
@@ -197,8 +199,22 @@ pub const AsrV4 = struct {
     sc_phoneme_b: ?[]f32 = null,
     owned: std.ArrayList([]f32),
 
+    pub fn numTextFrames(self: *const AsrV4, num_samples: usize) usize {
+        if (self.text_head_w == null) return 0;
+        return self.spec.numTextFrames(num_samples);
+    }
+
+    pub fn numPhonemeFrames(self: *const AsrV4, num_samples: usize) usize {
+        if (self.phoneme_head_w == null) return 0;
+        if (self.spec.stem_kind == .dw_conv2d_8x and self.phoneme_up_w == null) {
+            return self.spec.numTextFrames(num_samples);
+        }
+        return self.spec.numPhonemeFrames(num_samples);
+    }
+
     fn take(self: *AsrV4, p: *const pkg.Package, name: []const u8) ![]f32 {
         const tensor = try p.getF32(self.alloc, name);
+        errdefer self.alloc.free(tensor);
         try self.owned.append(self.alloc, tensor);
         return tensor;
     }
@@ -213,6 +229,10 @@ pub const AsrV4 = struct {
         const parsed = try std.json.parseFromSlice(MetaJson, alloc, meta_bytes, .{ .ignore_unknown_fields = true });
         defer parsed.deinit();
         const ms = parsed.value.spec;
+        if (ms.multiscale_unet) return error.UnsupportedMultiscaleUnet;
+        if (ms.d_model == 0 or ms.num_heads == 0 or (ms.d_model % ms.num_heads) != 0 or ms.n_mels == 0) {
+            return error.InvalidSpec;
+        }
 
         const stem_kind: StemKind = if (std.mem.eql(u8, ms.stem_type, "conv1d_2x"))
             .conv1d_2x
@@ -259,17 +279,28 @@ pub const AsrV4 = struct {
         var self: AsrV4 = undefined;
         self.alloc = alloc;
         self.spec = spec;
+        self.meta_json = &.{};
         self.owned = .empty;
         self.blocks = &.{};
         errdefer self.deinit();
 
+        self.meta_json = try alloc.dupe(u8, meta_bytes);
+
         // Procedural STFT & Slaney mel filterbank (zero bytes in .hama!)
-        self.stft_re = try buildStftBasis(alloc, false);
-        try self.owned.append(alloc, self.stft_re);
-        self.stft_im = try buildStftBasis(alloc, true);
-        try self.owned.append(alloc, self.stft_im);
-        self.mel_fb_t = try buildSlaneyMelFilterbankTransposed(alloc, SAMPLE_RATE, N_FFT, spec.n_mels, F_MIN, F_MAX);
-        try self.owned.append(alloc, self.mel_fb_t);
+        const sre = try buildStftBasis(alloc, false);
+        errdefer alloc.free(sre);
+        try self.owned.append(alloc, sre);
+        self.stft_re = sre;
+
+        const sim = try buildStftBasis(alloc, true);
+        errdefer alloc.free(sim);
+        try self.owned.append(alloc, sim);
+        self.stft_im = sim;
+
+        const mfb = try buildSlaneyMelFilterbankTransposed(alloc, SAMPLE_RATE, N_FFT, spec.n_mels, F_MIN, F_MAX);
+        errdefer alloc.free(mfb);
+        try self.owned.append(alloc, mfb);
+        self.mel_fb_t = mfb;
 
         // Stem weights
         self.stem = .{
@@ -392,10 +423,14 @@ pub const AsrV4 = struct {
         self.sc_phoneme_w = try self.takeOpt(p, "sc_phoneme_proj.weight");
         self.sc_phoneme_b = try self.takeOpt(p, "sc_phoneme_proj.bias");
 
+        if (self.text_head_w == null) self.spec.num_text_classes = 0;
+        if (self.phoneme_head_w == null) self.spec.num_phoneme_classes = 0;
+
         return self;
     }
 
     pub fn deinit(self: *AsrV4) void {
+        if (self.meta_json.len > 0) self.alloc.free(self.meta_json);
         if (self.blocks.len > 0) self.alloc.free(self.blocks);
         for (self.owned.items) |tensor| self.alloc.free(tensor);
         self.owned.deinit(self.alloc);
@@ -713,9 +748,7 @@ pub const AsrV4 = struct {
                 const crow = context[i * D + qoff ..][0..Dh];
                 @memset(crow, 0);
                 for (0..T) |j| {
-                    const w = scores[j];
-                    const vrow = qkv[j * 3 * D + voff ..][0..Dh];
-                    for (0..Dh) |d| crow[d] += w * vrow[d];
+                    k_mm.axpy(crow, scores[j], qkv[j * 3 * D + voff ..][0..Dh], Dh);
                 }
             }
         }
@@ -860,11 +893,13 @@ fn pwConv2d(out: []f32, x: []const f32, w: []const f32, b: []const f32, c_in: us
         const orow = out[oc * spatial ..][0..spatial];
         @memset(orow, bias);
         for (0..c_in) |ic| {
-            const weight = w[oc * c_in + ic];
-            const xrow = x[ic * spatial ..][0..spatial];
-            for (0..spatial) |s| orow[s] += weight * xrow[s];
+            k_mm.axpy(orow, w[oc * c_in + ic], x[ic * spatial ..][0..spatial], spatial);
         }
     }
+}
+
+inline fn cleanSample(v: f32) f32 {
+    return if (std.math.isFinite(v)) v else 0.0;
 }
 
 fn reflectIndex(idx: isize, n: usize) usize {
@@ -885,12 +920,12 @@ fn reflectPad(dst: []f32, src: []const f32, pad: usize) void {
     }
     for (0..pad) |i| {
         const idx: isize = @as(isize, @intCast(i)) - @as(isize, @intCast(pad));
-        dst[i] = src[reflectIndex(idx, n)];
+        dst[i] = cleanSample(src[reflectIndex(idx, n)]);
     }
-    @memcpy(dst[pad .. pad + n], src);
+    for (src, 0..) |v, k| dst[pad + k] = cleanSample(v);
     for (0..pad) |j| {
         const idx: isize = @as(isize, @intCast(n + j));
-        dst[pad + n + j] = src[reflectIndex(idx, n)];
+        dst[pad + n + j] = cleanSample(src[reflectIndex(idx, n)]);
     }
 }
 

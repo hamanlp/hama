@@ -285,7 +285,15 @@ export const pronunciationReplace = async (
 export {
   ASRNodeModel,
   decodeCtcTokens,
+  readWavBytes,
 } from "./asr.js";
+export {
+  ASRV4Model,
+  type ASRV4InitOptions,
+  type ASRV4PhonemeSpan,
+  type ASRV4Result,
+  type WordSpan,
+} from "./asr_v4.js";
 export { ctcPhonemeSpans, ASR_OUTPUT_FRAME_SAMPLES } from "./ctc.js";
 export type { PhonemeSpan } from "./ctc.js";
 export { P2GNodeModel } from "./p2g.js";
