@@ -160,6 +160,103 @@ def _decode_clean_ipa(
     return phonemes, " ".join(phonemes), " | ".join(" ".join(w) for w in words), spans
 
 
+def _log_add(a: float, b: float) -> float:
+    if a == -math.inf:
+        return b
+    if b == -math.inf:
+        return a
+    if a > b:
+        return a + math.log1p(math.exp(b - a))
+    return b + math.log1p(math.exp(a - b))
+
+
+def _beam_ctc_runs(
+    log_probs: np.ndarray,
+    blank_id: int,
+    offset_ms: float,
+    frame_ms: float,
+    beam_size: int = 8,
+    topk_tokens: int = 8,
+    blank_skip_prob: float = 0.97,
+) -> List[tuple[int, float, float, float]]:
+    """Zero-byte blank-skipping CTC prefix beam search returning `(token_id, start_ms, end_ms, prob)` runs."""
+    if log_probs.size == 0:
+        return []
+    if beam_size <= 1:
+        return _collapse_ctc_runs(log_probs, blank_id, offset_ms, frame_ms)
+
+    T, V = int(log_probs.shape[0]), int(log_probs.shape[1])
+    k = min(topk_tokens, V)
+    blank_skip_lp = math.log(blank_skip_prob)
+
+    # prefix (tuple[int, ...]) -> (p_blank, p_non_blank, spans tuple[(tok, start_f, end_f, peak_lp), ...])
+    beams: dict[tuple[int, ...], tuple[float, float, tuple[tuple[int, int, int, float], ...]]] = {
+        (): (0.0, -math.inf, ()),
+    }
+
+    for t in range(T):
+        row = log_probs[t]
+        lp_blank = float(row[blank_id])
+        if lp_blank >= blank_skip_lp:
+            beams = {
+                pref: (_log_add(pb, pnb) + lp_blank, -math.inf, spans)
+                for pref, (pb, pnb, spans) in beams.items()
+            }
+            continue
+
+        cand_ids = np.argpartition(row, -k)[-k:]
+        next_beams: dict[tuple[int, ...], tuple[float, float, tuple[tuple[int, int, int, float], ...]]] = {}
+
+        def _merge(
+            pref: tuple[int, ...],
+            add_pb: float,
+            add_pnb: float,
+            spans: tuple[tuple[int, int, int, float], ...],
+        ) -> None:
+            cur = next_beams.get(pref)
+            if cur is None:
+                next_beams[pref] = (add_pb, add_pnb, spans)
+            else:
+                # Keep spans from whichever branch currently carries higher probability mass
+                best_spans = spans if _log_add(add_pb, add_pnb) > _log_add(cur[0], cur[1]) else cur[2]
+                next_beams[pref] = (_log_add(cur[0], add_pb), _log_add(cur[1], add_pnb), best_spans)
+
+        for pref, (pb, pnb, spans) in beams.items():
+            p_tot = _log_add(pb, pnb)
+            _merge(pref, p_tot + lp_blank, -math.inf, spans)
+            last_tok = pref[-1] if pref else -1
+            for cid_np in cand_ids:
+                c = int(cid_np)
+                if c == blank_id:
+                    continue
+                lp_c = float(row[c])
+                if c == last_tok:
+                    if pnb > -math.inf:
+                        lt, ls, _, lpk = spans[-1]
+                        upd = spans[:-1] + ((lt, ls, t + 1, max(lpk, lp_c)),)
+                        _merge(pref, -math.inf, pnb + lp_c, upd)
+                    if pb > -math.inf:
+                        _merge(pref + (c,), -math.inf, pb + lp_c, spans + ((c, t, t + 1, lp_c),))
+                else:
+                    _merge(pref + (c,), -math.inf, p_tot + lp_c, spans + ((c, t, t + 1, lp_c),))
+
+        if len(next_beams) > beam_size:
+            ranked = sorted(
+                next_beams.items(),
+                key=lambda kv: _log_add(kv[1][0], kv[1][1]),
+                reverse=True,
+            )[:beam_size]
+            beams = dict(ranked)
+        else:
+            beams = next_beams
+
+    best_spans = max(beams.items(), key=lambda kv: _log_add(kv[1][0], kv[1][1]))[1][2]
+    return [
+        (tok, offset_ms + s * frame_ms, offset_ms + e * frame_ms, float(min(1.0, max(0.0, math.exp(min(0.0, pk))))))
+        for tok, s, e, pk in best_spans
+    ]
+
+
 class ASRV4Model:
     """Tiny-ASR v4 Dual-Head inference model (English Text + 40ms Clean IPA)."""
 
@@ -171,6 +268,7 @@ class ASRV4Model:
         phoneme_tokens: Sequence[str] | None = None,
         chunk_length_s: float = 25.0,
         overlap_s: float = 2.0,
+        beam_size: int = 1,
     ):
         raw_bytes = _read_v4_hama_bytes(model_path)
         self.session = _engine.AsrV4Session(raw_bytes)
@@ -193,6 +291,7 @@ class ASRV4Model:
 
         self.chunk_length_s = float(chunk_length_s)
         self.overlap_s = float(overlap_s)
+        self.beam_size = max(1, int(beam_size))
 
     def close(self) -> None:
         if getattr(self, "session", None) is not None:
@@ -242,7 +341,7 @@ class ASRV4Model:
         if n_samples <= max_chunk:
             out = self.session.forward(mono)
             t_runs = (
-                _collapse_ctc_runs(out["text_log_probs"], self.text_blank_id, 0.0, self.text_frame_ms)
+                _beam_ctc_runs(out["text_log_probs"], self.text_blank_id, 0.0, self.text_frame_ms, beam_size=self.beam_size)
                 if "text_log_probs" in out
                 else []
             )
@@ -266,7 +365,7 @@ class ASRV4Model:
 
                 out = self.session.forward(chunk)
                 if "text_log_probs" in out:
-                    for r in _collapse_ctc_runs(out["text_log_probs"], self.text_blank_id, offset_ms, self.text_frame_ms):
+                    for r in _beam_ctc_runs(out["text_log_probs"], self.text_blank_id, offset_ms, self.text_frame_ms, beam_size=self.beam_size):
                         mid = 0.5 * (r[1] + r[2])
                         if keep_start_ms <= mid < keep_end_ms:
                             t_runs.append(r)

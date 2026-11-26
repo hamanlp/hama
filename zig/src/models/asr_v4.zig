@@ -206,6 +206,7 @@ pub const AsrV4 = struct {
     blocks: []BlockWeights,
     loop_film_gamma: ?[]f32 = null,
     loop_film_beta: ?[]f32 = null,
+    loop_anchor_gate: ?[]f32 = null,
     loop_loras: []LoopLoraWeights = &.{},
     text_head_w: ?[]f32 = null,
     text_head_b: ?[]f32 = null,
@@ -443,10 +444,11 @@ pub const AsrV4 = struct {
             };
         }
 
-        // Looped Conformer FiLM + Per-Loop LoRA weights (if num_loops > 1)
+        // Looped Conformer FiLM + Acoustic Anchor Gate + Per-Loop LoRA weights (if num_loops > 1)
         if (spec.num_loops > 1) {
             self.loop_film_gamma = try self.take(p, "loop_film_gamma");
             self.loop_film_beta = try self.take(p, "loop_film_beta");
+            self.loop_anchor_gate = try self.takeOpt(p, "loop_anchor_gate");
             const num_core = spec.num_blocks - spec.num_stem_blocks;
             const total_lora = spec.num_loops * num_core;
             if (spec.loop_lora_rank > 0 and p.find("loop_loras.0.down.weight") != null) {
@@ -461,6 +463,7 @@ pub const AsrV4 = struct {
         } else {
             self.loop_film_gamma = null;
             self.loop_film_beta = null;
+            self.loop_anchor_gate = null;
         }
 
         // Output & self-conditioning heads
@@ -659,7 +662,21 @@ pub const AsrV4 = struct {
                 }
             }
 
+            const h_stem = if (self.loop_anchor_gate != null) try sc.dupe(f32, h) else &[_]f32{};
+
             for (0..self.spec.num_loops) |r| {
+                if (r > 0) {
+                    if (self.loop_anchor_gate) |ag| {
+                        const gate = ag[(r - 1) * D ..][0..D];
+                        for (0..T) |t| {
+                            const row = h[t * D ..][0..D];
+                            const srow = h_stem[t * D ..][0..D];
+                            for (0..D) |d| {
+                                row[d] += gate[d] * srow[d];
+                            }
+                        }
+                    }
+                }
                 for (0..num_core) |c_idx| {
                     const step_idx = r * num_core + c_idx;
                     const gamma = self.loop_film_gamma.?[step_idx * D ..][0..D];
