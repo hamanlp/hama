@@ -114,27 +114,28 @@ const MetaJson = struct {
 };
 
 const FfnWeights = struct {
+    hidden_dim: usize,
     norm_w: []f32,
     norm_b: []f32,
-    fc1_w: []f32, // [FF*(1 or 2), D]
+    fc1_w: pkg.LinearWeight, // [FF*(1 or 2), D]
     fc1_b: []f32,
-    fc2_w: []f32, // [D, FF]
+    fc2_w: pkg.LinearWeight, // [D, FF]
     fc2_b: []f32,
 };
 
 const AttnWeights = struct {
     norm_w: []f32,
     norm_b: []f32,
-    qkv_w: []f32, // [3D, D]
+    qkv_w: pkg.LinearWeight, // [3D, D]
     qkv_b: []f32,
-    out_w: []f32, // [D, D]
+    out_w: pkg.LinearWeight, // [D, D]
     out_b: []f32,
 };
 
 const ConvWeights = struct {
     norm_w: []f32,
     norm_b: []f32,
-    pw1_w: []f32, // [2D, D]
+    pw1_w: pkg.LinearWeight, // [2D, D]
     pw1_b: []f32,
     dw_w: ?[]f32 = null, // [D, 1, K]
     dw_b: ?[]f32 = null,
@@ -144,13 +145,13 @@ const ConvWeights = struct {
     dw_long_b: ?[]f32 = null,
     dw_norm_w: []f32,
     dw_norm_b: []f32,
-    pw2_w: []f32, // [D, D]
+    pw2_w: pkg.LinearWeight, // [D, D]
     pw2_b: []f32,
 };
 
 const LoopLoraWeights = struct {
-    down_w: []f32, // [rank, D]
-    up_w: []f32, // [D, rank]
+    down_w: pkg.LinearWeight, // [rank, D]
+    up_w: pkg.LinearWeight, // [D, rank]
 };
 
 const BlockWeights = struct {
@@ -179,7 +180,7 @@ const StemWeights = struct {
     dw3_b: ?[]f32 = null,
     pw3_w: ?[]f32 = null, // [mid, mid]
     pw3_b: ?[]f32 = null,
-    out_proj_w: ?[]f32 = null, // [D, mid*freq_out]
+    out_proj_w: ?pkg.LinearWeight = null, // [D, mid*freq_out]
     out_proj_b: ?[]f32 = null,
     norm_w: []f32,
     norm_b: []f32,
@@ -208,17 +209,25 @@ pub const AsrV4 = struct {
     loop_film_beta: ?[]f32 = null,
     loop_anchor_gate: ?[]f32 = null,
     loop_loras: []LoopLoraWeights = &.{},
-    text_head_w: ?[]f32 = null,
+    text_head_w: ?pkg.LinearWeight = null,
     text_head_b: ?[]f32 = null,
-    phoneme_head_w: ?[]f32 = null,
+    phoneme_head_w: ?pkg.LinearWeight = null,
     phoneme_head_b: ?[]f32 = null,
     phoneme_up_w: ?[]f32 = null,
     phoneme_up_b: ?[]f32 = null,
-    sc_text_w: ?[]f32 = null,
+    sc_text_w: ?pkg.LinearWeight = null,
     sc_text_b: ?[]f32 = null,
-    sc_phoneme_w: ?[]f32 = null,
+    sc_phoneme_w: ?pkg.LinearWeight = null,
     sc_phoneme_b: ?[]f32 = null,
     owned: std.ArrayList([]f32),
+    owned_weights: std.ArrayList(pkg.LinearWeight),
+
+    pub fn weightBytesInRam(self: *const AsrV4) usize {
+        var total: usize = 0;
+        for (self.owned.items) |buf| total += buf.len * @sizeOf(f32);
+        for (self.owned_weights.items) |w| total += w.byteSize();
+        return total;
+    }
 
     pub fn numTextFrames(self: *const AsrV4, num_samples: usize) usize {
         if (self.text_head_w == null) return 0;
@@ -243,6 +252,18 @@ pub const AsrV4 = struct {
     fn takeOpt(self: *AsrV4, p: *const pkg.Package, name: []const u8) !?[]f32 {
         if (p.find(name) == null) return null;
         return try self.take(p, name);
+    }
+
+    fn takeWeight(self: *AsrV4, p: *const pkg.Package, name: []const u8) !pkg.LinearWeight {
+        const w = try p.getLinearWeight(self.alloc, name);
+        errdefer w.deinit(self.alloc);
+        try self.owned_weights.append(self.alloc, w);
+        return w;
+    }
+
+    fn takeWeightOpt(self: *AsrV4, p: *const pkg.Package, name: []const u8) !?pkg.LinearWeight {
+        if (p.find(name) == null) return null;
+        return try self.takeWeight(p, name);
     }
 
     pub fn init(alloc: std.mem.Allocator, p: *const pkg.Package) !AsrV4 {
@@ -309,6 +330,7 @@ pub const AsrV4 = struct {
         self.spec = spec;
         self.meta_json = &.{};
         self.owned = .empty;
+        self.owned_weights = .empty;
         self.blocks = &.{};
         self.loop_loras = &.{};
         errdefer self.deinit();
@@ -347,7 +369,7 @@ pub const AsrV4 = struct {
                 self.stem.freq_out = (spec.n_mels + 1) / 2;
                 self.stem.conv1_w = try self.take(p, "stem.conv1.weight");
                 self.stem.conv1_b = try self.take(p, "stem.conv1.bias");
-                self.stem.out_proj_w = try self.take(p, "stem.out_proj.weight");
+                self.stem.out_proj_w = try self.takeWeight(p, "stem.out_proj.weight");
                 self.stem.out_proj_b = try self.take(p, "stem.out_proj.bias");
             },
             .conv2d_4x => {
@@ -358,7 +380,7 @@ pub const AsrV4 = struct {
                 self.stem.conv1_b = try self.take(p, "stem.conv1.bias");
                 self.stem.conv2_w = try self.take(p, "stem.conv2.weight");
                 self.stem.conv2_b = try self.take(p, "stem.conv2.bias");
-                self.stem.out_proj_w = try self.take(p, "stem.out_proj.weight");
+                self.stem.out_proj_w = try self.takeWeight(p, "stem.out_proj.weight");
                 self.stem.out_proj_b = try self.take(p, "stem.out_proj.bias");
             },
             .dw_conv2d_4x => {
@@ -371,7 +393,7 @@ pub const AsrV4 = struct {
                 self.stem.dw2_b = try self.take(p, "stem.dw2.bias");
                 self.stem.pw2_w = try self.take(p, "stem.pw2.weight");
                 self.stem.pw2_b = try self.take(p, "stem.pw2.bias");
-                self.stem.out_proj_w = try self.take(p, "stem.out_proj.weight");
+                self.stem.out_proj_w = try self.takeWeight(p, "stem.out_proj.weight");
                 self.stem.out_proj_b = try self.take(p, "stem.out_proj.bias");
             },
             .dw_conv2d_8x => {
@@ -389,36 +411,39 @@ pub const AsrV4 = struct {
                 self.stem.dw3_b = try self.take(p, "stem.dw3.bias");
                 self.stem.pw3_w = try self.take(p, "stem.pw3.weight");
                 self.stem.pw3_b = try self.take(p, "stem.pw3.bias");
-                self.stem.out_proj_w = try self.take(p, "stem.out_proj.weight");
+                self.stem.out_proj_w = try self.takeWeight(p, "stem.out_proj.weight");
                 self.stem.out_proj_b = try self.take(p, "stem.out_proj.bias");
             },
         }
 
-        // Conformer blocks
+        // Conformer blocks (packed INT8 / Q4_G32 weights stay compressed in RAM!)
         self.blocks = try alloc.alloc(BlockWeights, spec.num_blocks);
         var nb: [128]u8 = undefined;
         for (0..spec.num_blocks) |i| {
+            const f1_fc2_t = try p.must(try std.fmt.bufPrint(&nb, "blocks.{d}.ffn1.fc2.weight", .{i}));
+            const f2_fc2_t = try p.must(try std.fmt.bufPrint(&nb, "blocks.{d}.ffn2.fc2.weight", .{i}));
             self.blocks[i] = .{
                 .ffn1 = .{
+                    .hidden_dim = @intCast(f1_fc2_t.dims[1]),
                     .norm_w = try self.take(p, try std.fmt.bufPrint(&nb, "blocks.{d}.ffn1.norm.weight", .{i})),
                     .norm_b = try self.take(p, try std.fmt.bufPrint(&nb, "blocks.{d}.ffn1.norm.bias", .{i})),
-                    .fc1_w = try self.take(p, try std.fmt.bufPrint(&nb, "blocks.{d}.ffn1.fc1.weight", .{i})),
+                    .fc1_w = try self.takeWeight(p, try std.fmt.bufPrint(&nb, "blocks.{d}.ffn1.fc1.weight", .{i})),
                     .fc1_b = try self.take(p, try std.fmt.bufPrint(&nb, "blocks.{d}.ffn1.fc1.bias", .{i})),
-                    .fc2_w = try self.take(p, try std.fmt.bufPrint(&nb, "blocks.{d}.ffn1.fc2.weight", .{i})),
+                    .fc2_w = try self.takeWeight(p, try std.fmt.bufPrint(&nb, "blocks.{d}.ffn1.fc2.weight", .{i})),
                     .fc2_b = try self.take(p, try std.fmt.bufPrint(&nb, "blocks.{d}.ffn1.fc2.bias", .{i})),
                 },
                 .attn = .{
                     .norm_w = try self.take(p, try std.fmt.bufPrint(&nb, "blocks.{d}.mhsa.norm.weight", .{i})),
                     .norm_b = try self.take(p, try std.fmt.bufPrint(&nb, "blocks.{d}.mhsa.norm.bias", .{i})),
-                    .qkv_w = try self.take(p, try std.fmt.bufPrint(&nb, "blocks.{d}.mhsa.qkv.weight", .{i})),
+                    .qkv_w = try self.takeWeight(p, try std.fmt.bufPrint(&nb, "blocks.{d}.mhsa.qkv.weight", .{i})),
                     .qkv_b = try self.take(p, try std.fmt.bufPrint(&nb, "blocks.{d}.mhsa.qkv.bias", .{i})),
-                    .out_w = try self.take(p, try std.fmt.bufPrint(&nb, "blocks.{d}.mhsa.out_proj.weight", .{i})),
+                    .out_w = try self.takeWeight(p, try std.fmt.bufPrint(&nb, "blocks.{d}.mhsa.out_proj.weight", .{i})),
                     .out_b = try self.take(p, try std.fmt.bufPrint(&nb, "blocks.{d}.mhsa.out_proj.bias", .{i})),
                 },
                 .conv = .{
                     .norm_w = try self.take(p, try std.fmt.bufPrint(&nb, "blocks.{d}.conv.norm.weight", .{i})),
                     .norm_b = try self.take(p, try std.fmt.bufPrint(&nb, "blocks.{d}.conv.norm.bias", .{i})),
-                    .pw1_w = try self.take(p, try std.fmt.bufPrint(&nb, "blocks.{d}.conv.pw1.weight", .{i})),
+                    .pw1_w = try self.takeWeight(p, try std.fmt.bufPrint(&nb, "blocks.{d}.conv.pw1.weight", .{i})),
                     .pw1_b = try self.take(p, try std.fmt.bufPrint(&nb, "blocks.{d}.conv.pw1.bias", .{i})),
                     .dw_w = if (!spec.multiscale_conv) try self.take(p, try std.fmt.bufPrint(&nb, "blocks.{d}.conv.dw.weight", .{i})) else null,
                     .dw_b = if (!spec.multiscale_conv) try self.take(p, try std.fmt.bufPrint(&nb, "blocks.{d}.conv.dw.bias", .{i})) else null,
@@ -428,15 +453,16 @@ pub const AsrV4 = struct {
                     .dw_long_b = if (spec.multiscale_conv) try self.take(p, try std.fmt.bufPrint(&nb, "blocks.{d}.conv.dw_long.bias", .{i})) else null,
                     .dw_norm_w = try self.take(p, try std.fmt.bufPrint(&nb, "blocks.{d}.conv.post_dw_norm.weight", .{i})),
                     .dw_norm_b = try self.take(p, try std.fmt.bufPrint(&nb, "blocks.{d}.conv.post_dw_norm.bias", .{i})),
-                    .pw2_w = try self.take(p, try std.fmt.bufPrint(&nb, "blocks.{d}.conv.pw2.weight", .{i})),
+                    .pw2_w = try self.takeWeight(p, try std.fmt.bufPrint(&nb, "blocks.{d}.conv.pw2.weight", .{i})),
                     .pw2_b = try self.take(p, try std.fmt.bufPrint(&nb, "blocks.{d}.conv.pw2.bias", .{i})),
                 },
                 .ffn2 = .{
+                    .hidden_dim = @intCast(f2_fc2_t.dims[1]),
                     .norm_w = try self.take(p, try std.fmt.bufPrint(&nb, "blocks.{d}.ffn2.norm.weight", .{i})),
                     .norm_b = try self.take(p, try std.fmt.bufPrint(&nb, "blocks.{d}.ffn2.norm.bias", .{i})),
-                    .fc1_w = try self.take(p, try std.fmt.bufPrint(&nb, "blocks.{d}.ffn2.fc1.weight", .{i})),
+                    .fc1_w = try self.takeWeight(p, try std.fmt.bufPrint(&nb, "blocks.{d}.ffn2.fc1.weight", .{i})),
                     .fc1_b = try self.take(p, try std.fmt.bufPrint(&nb, "blocks.{d}.ffn2.fc1.bias", .{i})),
-                    .fc2_w = try self.take(p, try std.fmt.bufPrint(&nb, "blocks.{d}.ffn2.fc2.weight", .{i})),
+                    .fc2_w = try self.takeWeight(p, try std.fmt.bufPrint(&nb, "blocks.{d}.ffn2.fc2.weight", .{i})),
                     .fc2_b = try self.take(p, try std.fmt.bufPrint(&nb, "blocks.{d}.ffn2.fc2.bias", .{i})),
                 },
                 .final_norm_w = try self.take(p, try std.fmt.bufPrint(&nb, "blocks.{d}.final_norm.weight", .{i})),
@@ -455,8 +481,8 @@ pub const AsrV4 = struct {
                 self.loop_loras = try alloc.alloc(LoopLoraWeights, total_lora);
                 for (0..total_lora) |li| {
                     self.loop_loras[li] = .{
-                        .down_w = try self.take(p, try std.fmt.bufPrint(&nb, "loop_loras.{d}.down.weight", .{li})),
-                        .up_w = try self.take(p, try std.fmt.bufPrint(&nb, "loop_loras.{d}.up.weight", .{li})),
+                        .down_w = try self.takeWeight(p, try std.fmt.bufPrint(&nb, "loop_loras.{d}.down.weight", .{li})),
+                        .up_w = try self.takeWeight(p, try std.fmt.bufPrint(&nb, "loop_loras.{d}.up.weight", .{li})),
                     };
                 }
             }
@@ -467,15 +493,15 @@ pub const AsrV4 = struct {
         }
 
         // Output & self-conditioning heads
-        self.text_head_w = try self.takeOpt(p, "text_head.weight");
+        self.text_head_w = try self.takeWeightOpt(p, "text_head.weight");
         self.text_head_b = try self.takeOpt(p, "text_head.bias");
-        self.phoneme_head_w = try self.takeOpt(p, "phoneme_head.weight");
+        self.phoneme_head_w = try self.takeWeightOpt(p, "phoneme_head.weight");
         self.phoneme_head_b = try self.takeOpt(p, "phoneme_head.bias");
         self.phoneme_up_w = try self.takeOpt(p, "phoneme_up_conv.weight");
         self.phoneme_up_b = try self.takeOpt(p, "phoneme_up_conv.bias");
-        self.sc_text_w = try self.takeOpt(p, "sc_text_proj.weight");
+        self.sc_text_w = try self.takeWeightOpt(p, "sc_text_proj.weight");
         self.sc_text_b = try self.takeOpt(p, "sc_text_proj.bias");
-        self.sc_phoneme_w = try self.takeOpt(p, "sc_phoneme_proj.weight");
+        self.sc_phoneme_w = try self.takeWeightOpt(p, "sc_phoneme_proj.weight");
         self.sc_phoneme_b = try self.takeOpt(p, "sc_phoneme_proj.bias");
 
         if (self.text_head_w == null) self.spec.num_text_classes = 0;
@@ -490,6 +516,8 @@ pub const AsrV4 = struct {
         if (self.loop_loras.len > 0) self.alloc.free(self.loop_loras);
         for (self.owned.items) |tensor| self.alloc.free(tensor);
         self.owned.deinit(self.alloc);
+        for (self.owned_weights.items) |w| w.deinit(self.alloc);
+        self.owned_weights.deinit(self.alloc);
         self.* = undefined;
     }
 
@@ -618,7 +646,7 @@ pub const AsrV4 = struct {
                     }
                 }
                 h = try sc.alloc(f32, T * D);
-                k_mm.linear(h, flat, self.stem.out_proj_w.?, self.stem.out_proj_b.?, T, flat_dim, D);
+                k_mm.linearWeight(h, flat, self.stem.out_proj_w.?, self.stem.out_proj_b.?, T, flat_dim, D);
             },
         }
         k_ln.layerNorm(h, T, D, self.stem.norm_w, self.stem.norm_b, LN_EPS);
@@ -654,10 +682,10 @@ pub const AsrV4 = struct {
                 if (self.sc_phoneme_w) |scw| {
                     const Vp = self.spec.num_phoneme_classes;
                     const ph_probs = try sc.alloc(f32, T * Vp);
-                    k_mm.linear(ph_probs, h, self.phoneme_head_w.?, self.phoneme_head_b.?, T, D, Vp);
+                    k_mm.linearWeight(ph_probs, h, self.phoneme_head_w.?, self.phoneme_head_b.?, T, D, Vp);
                     k_soft.softmax(ph_probs, T, Vp, null);
                     const delta = try sc.alloc(f32, T * D);
-                    k_mm.linear(delta, ph_probs, scw, self.sc_phoneme_b.?, T, Vp, D);
+                    k_mm.linearWeight(delta, ph_probs, scw, self.sc_phoneme_b.?, T, Vp, D);
                     for (h, delta) |*dst, d| dst.* += d;
                 }
             }
@@ -694,9 +722,9 @@ pub const AsrV4 = struct {
                     if (self.loop_loras.len > 0) {
                         const lora = self.loop_loras[step_idx];
                         const l_mid = try sc.alloc(f32, T * rank);
-                        k_mm.linear(l_mid, h_mod, lora.down_w, null, T, D, rank);
+                        k_mm.linearWeight(l_mid, h_mod, lora.down_w, null, T, D, rank);
                         const l_out = try sc.alloc(f32, T * D);
-                        k_mm.linear(l_out, l_mid, lora.up_w, null, T, rank, D);
+                        k_mm.linearWeight(l_out, l_mid, lora.up_w, null, T, rank, D);
                         for (h, l_out) |*dst, dv| dst.* += dv;
                     }
                 }
@@ -706,20 +734,20 @@ pub const AsrV4 = struct {
                         if (self.sc_text_w) |scw| {
                             const Vt = self.spec.num_text_classes;
                             const tx_probs = try sc.alloc(f32, T * Vt);
-                            k_mm.linear(tx_probs, h, self.text_head_w.?, self.text_head_b.?, T, D, Vt);
+                            k_mm.linearWeight(tx_probs, h, self.text_head_w.?, self.text_head_b.?, T, D, Vt);
                             k_soft.softmax(tx_probs, T, Vt, null);
                             const delta = try sc.alloc(f32, T * D);
-                            k_mm.linear(delta, tx_probs, scw, self.sc_text_b.?, T, Vt, D);
+                            k_mm.linearWeight(delta, tx_probs, scw, self.sc_text_b.?, T, Vt, D);
                             for (h, delta) |*dst, d| dst.* += d;
                         }
                     } else if (self.phoneme_head_w != null and !is_8x) {
                         if (self.sc_phoneme_w) |scw| {
                             const Vp = self.spec.num_phoneme_classes;
                             const ph_probs = try sc.alloc(f32, T * Vp);
-                            k_mm.linear(ph_probs, h, self.phoneme_head_w.?, self.phoneme_head_b.?, T, D, Vp);
+                            k_mm.linearWeight(ph_probs, h, self.phoneme_head_w.?, self.phoneme_head_b.?, T, D, Vp);
                             k_soft.softmax(ph_probs, T, Vp, null);
                             const delta = try sc.alloc(f32, T * D);
-                            k_mm.linear(delta, ph_probs, scw, self.sc_phoneme_b.?, T, Vp, D);
+                            k_mm.linearWeight(delta, ph_probs, scw, self.sc_phoneme_b.?, T, Vp, D);
                             for (h, delta) |*dst, d| dst.* += d;
                         }
                     }
@@ -738,10 +766,10 @@ pub const AsrV4 = struct {
                         if (self.sc_phoneme_w) |scw| {
                             const Vp = self.spec.num_phoneme_classes;
                             const ph_probs = try sc.alloc(f32, T * Vp);
-                            k_mm.linear(ph_probs, h, self.phoneme_head_w.?, self.phoneme_head_b.?, T, D, Vp);
+                            k_mm.linearWeight(ph_probs, h, self.phoneme_head_w.?, self.phoneme_head_b.?, T, D, Vp);
                             k_soft.softmax(ph_probs, T, Vp, null);
                             const delta = try sc.alloc(f32, T * D);
-                            k_mm.linear(delta, ph_probs, scw, self.sc_phoneme_b.?, T, Vp, D);
+                            k_mm.linearWeight(delta, ph_probs, scw, self.sc_phoneme_b.?, T, Vp, D);
                             for (h, delta) |*dst, d| dst.* += d;
                         }
                     }
@@ -749,10 +777,10 @@ pub const AsrV4 = struct {
                         if (self.sc_text_w) |scw| {
                             const Vt = self.spec.num_text_classes;
                             const tx_probs = try sc.alloc(f32, T * Vt);
-                            k_mm.linear(tx_probs, h, self.text_head_w.?, self.text_head_b.?, T, D, Vt);
+                            k_mm.linearWeight(tx_probs, h, self.text_head_w.?, self.text_head_b.?, T, D, Vt);
                             k_soft.softmax(tx_probs, T, Vt, null);
                             const delta = try sc.alloc(f32, T * D);
-                            k_mm.linear(delta, tx_probs, scw, self.sc_text_b.?, T, Vt, D);
+                            k_mm.linearWeight(delta, tx_probs, scw, self.sc_text_b.?, T, Vt, D);
                             for (h, delta) |*dst, d| dst.* += d;
                         }
                     }
@@ -764,7 +792,7 @@ pub const AsrV4 = struct {
         if (out.text_log_probs) |dst| {
             if (self.text_head_w) |tw| {
                 const Vt = self.spec.num_text_classes;
-                k_mm.linear(dst[0 .. T * Vt], h, tw, self.text_head_b.?, T, D, Vt);
+                k_mm.linearWeight(dst[0 .. T * Vt], h, tw, self.text_head_b.?, T, D, Vt);
                 k_soft.logSoftmax(dst[0 .. T * Vt], T, Vt);
             }
         }
@@ -790,10 +818,10 @@ pub const AsrV4 = struct {
                     for (0..T_ph) |t| for (0..D) |c| {
                         x_up[t * D + c] = conv_ct[c * T_ph + t];
                     };
-                    k_mm.linear(dst[0 .. T_ph * Vp], x_up, pw, self.phoneme_head_b.?, T_ph, D, Vp);
+                    k_mm.linearWeight(dst[0 .. T_ph * Vp], x_up, pw, self.phoneme_head_b.?, T_ph, D, Vp);
                     k_soft.logSoftmax(dst[0 .. T_ph * Vp], T_ph, Vp);
                 } else {
-                    k_mm.linear(dst[0 .. T * Vp], h, pw, self.phoneme_head_b.?, T, D, Vp);
+                    k_mm.linearWeight(dst[0 .. T * Vp], h, pw, self.phoneme_head_b.?, T, D, Vp);
                     k_soft.logSoftmax(dst[0 .. T * Vp], T, Vp);
                 }
             }
@@ -806,14 +834,14 @@ pub const AsrV4 = struct {
 
     fn runFfn(self: *const AsrV4, sc: std.mem.Allocator, h: []f32, T: usize, ff: FfnWeights) !void {
         const D = self.spec.d_model;
-        const hidden_dim = ff.fc2_w.len / D;
+        const hidden_dim = ff.hidden_dim;
         const norm = try sc.dupe(f32, h);
         k_ln.layerNorm(norm, T, D, ff.norm_w, ff.norm_b, LN_EPS);
 
         const mid = try sc.alloc(f32, T * hidden_dim);
         if (self.spec.swiglu) {
             const proj = try sc.alloc(f32, T * 2 * hidden_dim);
-            k_mm.linear(proj, norm, ff.fc1_w, ff.fc1_b, T, D, 2 * hidden_dim);
+            k_mm.linearWeight(proj, norm, ff.fc1_w, ff.fc1_b, T, D, 2 * hidden_dim);
             for (0..T) |t| {
                 const row = proj[t * 2 * hidden_dim ..];
                 const out_row = mid[t * hidden_dim ..][0..hidden_dim];
@@ -822,12 +850,12 @@ pub const AsrV4 = struct {
                 }
             }
         } else {
-            k_mm.linear(mid, norm, ff.fc1_w, ff.fc1_b, T, D, hidden_dim);
+            k_mm.linearWeight(mid, norm, ff.fc1_w, ff.fc1_b, T, D, hidden_dim);
             act.siluInplace(mid);
         }
 
         const out = try sc.alloc(f32, T * D);
-        k_mm.linear(out, mid, ff.fc2_w, ff.fc2_b, T, hidden_dim, D);
+        k_mm.linearWeight(out, mid, ff.fc2_w, ff.fc2_b, T, hidden_dim, D);
         for (h, out) |*dst, v| dst.* += 0.5 * v;
     }
 
@@ -850,7 +878,7 @@ pub const AsrV4 = struct {
         k_ln.layerNorm(norm, T, D, attn.norm_w, attn.norm_b, LN_EPS);
 
         const qkv = try sc.alloc(f32, T * 3 * D);
-        k_mm.linear(qkv, norm, attn.qkv_w, attn.qkv_b, T, D, 3 * D);
+        k_mm.linearWeight(qkv, norm, attn.qkv_w, attn.qkv_b, T, D, 3 * D);
 
         // Apply RoPE in-place to Q and K
         if (self.spec.use_rope) {
@@ -896,7 +924,7 @@ pub const AsrV4 = struct {
         }
 
         const out = try sc.alloc(f32, T * D);
-        k_mm.linear(out, context, attn.out_w, attn.out_b, T, D, D);
+        k_mm.linearWeight(out, context, attn.out_w, attn.out_b, T, D, D);
         for (h, out) |*dst, v| dst.* += v;
     }
 
@@ -907,9 +935,9 @@ pub const AsrV4 = struct {
         const norm = try sc.dupe(f32, h);
         k_ln.layerNorm(norm, T, D, conv.norm_w, conv.norm_b, LN_EPS);
 
-        // Pointwise1: [T, D] -> [T, 2D] via SIMD linear, then GLU -> [D, T]
+        // Pointwise1: [T, D] -> [T, 2D] via packed SIMD linear, then GLU -> [D, T]
         const pw1 = try sc.alloc(f32, T * 2 * D);
-        k_mm.linear(pw1, norm, conv.pw1_w, conv.pw1_b, T, D, 2 * D);
+        k_mm.linearWeight(pw1, norm, conv.pw1_w, conv.pw1_b, T, D, 2 * D);
 
         const gated_ct = try sc.alloc(f32, D * T);
         for (0..T) |t| {
@@ -929,7 +957,7 @@ pub const AsrV4 = struct {
             k_conv.conv1d(dw_ct, gated_ct, conv.dw_w.?, conv.dw_b.?, D, T, D, K, 1, K / 2, K / 2, 1, D);
         }
 
-        // Transpose [D, T] -> [T, D], per-frame LayerNorm + SiLU, then Pointwise2 via SIMD linear!
+        // Transpose [D, T] -> [T, D], per-frame LayerNorm + SiLU, then Pointwise2 via packed SIMD linear!
         const dw_tc = try sc.alloc(f32, T * D);
         for (0..T) |t| for (0..D) |c| {
             dw_tc[t * D + c] = dw_ct[c * T + t];
@@ -938,7 +966,7 @@ pub const AsrV4 = struct {
         act.siluInplace(dw_tc);
 
         const out = try sc.alloc(f32, T * D);
-        k_mm.linear(out, dw_tc, conv.pw2_w, conv.pw2_b, T, D, D);
+        k_mm.linearWeight(out, dw_tc, conv.pw2_w, conv.pw2_b, T, D, D);
         for (h, out) |*dst, v| dst.* += v;
     }
 

@@ -404,8 +404,3 @@ class AsrV4Session:
 
     def __del__(self):
         self.close()
-
-    def __del__(self):
-        if getattr(self, "_h", None) and _LIB is not None:
-            _LIB.hama_asr_v4_free(self._h)
-            self._h = None

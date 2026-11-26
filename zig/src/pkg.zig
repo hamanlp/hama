@@ -25,6 +25,36 @@ pub const DType = enum(u8) {
     q4_g32 = 6,
 };
 
+/// Packed weight matrix kept in native quantized format (INT8 / Q4_G32) in RAM
+/// for zero-expansion memory footprint and fused SIMD dot products.
+pub const LinearWeight = union(enum) {
+    f32: []f32,
+    i8: struct { data: []i8, scales: []f32 },
+    q4_g32: struct { packed_data: []u8, scales: []f32 },
+
+    pub fn deinit(self: LinearWeight, allocator: std.mem.Allocator) void {
+        switch (self) {
+            .f32 => |w| allocator.free(w),
+            .i8 => |w| {
+                allocator.free(w.data);
+                allocator.free(w.scales);
+            },
+            .q4_g32 => |w| {
+                allocator.free(w.packed_data);
+                allocator.free(w.scales);
+            },
+        }
+    }
+
+    pub fn byteSize(self: LinearWeight) usize {
+        return switch (self) {
+            .f32 => |w| w.len * @sizeOf(f32),
+            .i8 => |w| w.data.len + w.scales.len * @sizeOf(f32),
+            .q4_g32 => |w| w.packed_data.len + w.scales.len * @sizeOf(f32),
+        };
+    }
+};
+
 pub const Tensor = struct {
     name: []const u8,
     dtype: DType,
@@ -131,6 +161,40 @@ pub const Package = struct {
             else => unreachable,
         }
         return out;
+    }
+
+    /// Load a 2D/pointwise weight tensor keeping INT8 (`i8`) and Group-32 INT4 (`q4_g32`)
+    /// weights packed in RAM instead of expanding to FP32 (cuts RAM 4x-6x).
+    pub fn getLinearWeight(self: *const Package, allocator: std.mem.Allocator, name: []const u8) !LinearWeight {
+        const t = try self.must(name);
+        const n = try t.numel();
+        switch (t.dtype) {
+            .i8 => {
+                if (t.bytes.len < n) return error.Truncated;
+                var sname_buf: [256]u8 = undefined;
+                const sname = try std.fmt.bufPrint(&sname_buf, "{s}.__scale", .{name});
+                const scales = try self.getF32(allocator, sname);
+                errdefer allocator.free(scales);
+                const out_ch: usize = if (t.dims.len > 0) @intCast(t.dims[0]) else 1;
+                if (scales.len != out_ch or out_ch == 0 or (n % out_ch) != 0) return error.BadScaleShape;
+                const data = try allocator.alloc(i8, n);
+                @memcpy(@as([]u8, @ptrCast(data)), t.bytes[0..n]);
+                return .{ .i8 = .{ .data = data, .scales = scales } };
+            },
+            .q4_g32 => {
+                const packed_len = (n + 1) / 2;
+                if (t.bytes.len < packed_len) return error.Truncated;
+                var sname_buf: [256]u8 = undefined;
+                const sname = try std.fmt.bufPrint(&sname_buf, "{s}.__scale", .{name});
+                const scales = try self.getF32(allocator, sname);
+                errdefer allocator.free(scales);
+                const expected_groups = (n + 31) / 32;
+                if (scales.len != expected_groups) return error.BadScaleShape;
+                const packed_data = try allocator.dupe(u8, t.bytes[0..packed_len]);
+                return .{ .q4_g32 = .{ .packed_data = packed_data, .scales = scales } };
+            },
+            else => return .{ .f32 = try self.getF32(allocator, name) },
+        }
     }
 
     pub fn getBytes(self: *const Package, name: []const u8) ![]const u8 {
