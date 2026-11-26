@@ -22,6 +22,7 @@ pub const DType = enum(u8) {
     i32 = 3,
     u8 = 4,
     i8 = 5,
+    q4_g32 = 6,
 };
 
 pub const Tensor = struct {
@@ -73,6 +74,7 @@ pub const Package = struct {
             .f32 => if (t.bytes.len < (std.math.mul(usize, n, 4) catch return error.Overflow)) return error.Truncated,
             .f16 => if (t.bytes.len < (std.math.mul(usize, n, 2) catch return error.Overflow)) return error.Truncated,
             .i8 => if (t.bytes.len < n) return error.Truncated,
+            .q4_g32 => if (t.bytes.len < (n + 1) / 2) return error.Truncated,
             else => return error.NotFloatTensor,
         }
         const out = try allocator.alloc(f32, n);
@@ -109,6 +111,21 @@ pub const Package = struct {
                         const q: i8 = @bitCast(t.bytes[base + j]);
                         out[base + j] = @as(f32, @floatFromInt(q)) * sc;
                     }
+                }
+            },
+            .q4_g32 => {
+                var sname_buf: [256]u8 = undefined;
+                const sname = try std.fmt.bufPrint(&sname_buf, "{s}.__scale", .{name});
+                const scales = try self.getF32(allocator, sname);
+                defer allocator.free(scales);
+                const expected_groups = (n + 31) / 32;
+                if (scales.len != expected_groups) return error.BadScaleShape;
+                var i: usize = 0;
+                while (i < n) : (i += 1) {
+                    const byte = t.bytes[i / 2];
+                    const raw_nib: u8 = if ((i & 1) == 0) (byte & 0x0F) else (byte >> 4);
+                    const q: i8 = if (raw_nib >= 8) @as(i8, @intCast(raw_nib)) - 16 else @as(i8, @intCast(raw_nib));
+                    out[i] = @as(f32, @floatFromInt(q)) * scales[i / 32];
                 }
             },
             else => unreachable,
@@ -177,7 +194,7 @@ pub fn parse(allocator: std.mem.Allocator, bytes: []const u8) !Package {
         cur += 2;
         const name = bytes[cur .. cur + name_len];
         cur += name_len;
-        if (bytes[cur] > 5) return error.UnsupportedDType;
+        if (bytes[cur] > 6) return error.UnsupportedDType;
         const dtype: DType = @enumFromInt(bytes[cur]);
         const rank = bytes[cur + 1];
         cur += 2;

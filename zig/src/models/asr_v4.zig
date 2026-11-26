@@ -50,6 +50,10 @@ pub const Spec = struct {
     stem_kind: StemKind = .dw_conv2d_8x,
     use_rope: bool = true,
     swiglu: bool = false,
+    multiscale_conv: bool = false,
+    num_loops: usize = 1,
+    num_stem_blocks: usize = 2,
+    loop_lora_rank: usize = 0,
     num_text_classes: usize = 1025,
     num_phoneme_classes: usize = 45,
     interctc_mask: u64 = 0, // bitmask of 0-indexed interctc layers
@@ -97,6 +101,10 @@ const MetaJson = struct {
         pos_enc: []const u8 = "rope",
         swiglu: bool = false,
         multiscale_unet: bool = false,
+        multiscale_conv: bool = false,
+        num_loops: usize = 1,
+        num_stem_blocks: usize = 2,
+        loop_lora_rank: usize = 8,
         num_text_classes: usize = 1025,
         num_phoneme_classes: usize = 45,
         interctc_layers: []const usize = &.{},
@@ -128,12 +136,21 @@ const ConvWeights = struct {
     norm_b: []f32,
     pw1_w: []f32, // [2D, D]
     pw1_b: []f32,
-    dw_w: []f32, // [D, 1, K]
-    dw_b: []f32,
+    dw_w: ?[]f32 = null, // [D, 1, K]
+    dw_b: ?[]f32 = null,
+    dw_short_w: ?[]f32 = null, // [D/2, 1, 7]
+    dw_short_b: ?[]f32 = null,
+    dw_long_w: ?[]f32 = null, // [D - D/2, 1, 23]
+    dw_long_b: ?[]f32 = null,
     dw_norm_w: []f32,
     dw_norm_b: []f32,
     pw2_w: []f32, // [D, D]
     pw2_b: []f32,
+};
+
+const LoopLoraWeights = struct {
+    down_w: []f32, // [rank, D]
+    up_w: []f32, // [D, rank]
 };
 
 const BlockWeights = struct {
@@ -187,6 +204,9 @@ pub const AsrV4 = struct {
     mel_fb_t: []f32, // [n_mels, 201] (row-major [n_mels, N_FREQ] for SIMD k_mm.linear!)
     stem: StemWeights,
     blocks: []BlockWeights,
+    loop_film_gamma: ?[]f32 = null,
+    loop_film_beta: ?[]f32 = null,
+    loop_loras: []LoopLoraWeights = &.{},
     text_head_w: ?[]f32 = null,
     text_head_b: ?[]f32 = null,
     phoneme_head_w: ?[]f32 = null,
@@ -256,6 +276,9 @@ pub const AsrV4 = struct {
             }
         }
 
+        const num_loops = if (ms.num_loops == 0) @as(usize, 1) else ms.num_loops;
+        if (num_loops > 1 and ms.num_stem_blocks >= ms.num_blocks) return error.InvalidSpec;
+
         const spec: Spec = .{
             .n_mels = ms.n_mels,
             .d_model = ms.d_model,
@@ -266,6 +289,10 @@ pub const AsrV4 = struct {
             .stem_kind = stem_kind,
             .use_rope = std.mem.eql(u8, ms.pos_enc, "rope"),
             .swiglu = ms.swiglu,
+            .multiscale_conv = ms.multiscale_conv,
+            .num_loops = num_loops,
+            .num_stem_blocks = ms.num_stem_blocks,
+            .loop_lora_rank = if (num_loops > 1) ms.loop_lora_rank else 0,
             .num_text_classes = ms.num_text_classes,
             .num_phoneme_classes = ms.num_phoneme_classes,
             .interctc_mask = mask,
@@ -282,6 +309,7 @@ pub const AsrV4 = struct {
         self.meta_json = &.{};
         self.owned = .empty;
         self.blocks = &.{};
+        self.loop_loras = &.{};
         errdefer self.deinit();
 
         self.meta_json = try alloc.dupe(u8, meta_bytes);
@@ -391,8 +419,12 @@ pub const AsrV4 = struct {
                     .norm_b = try self.take(p, try std.fmt.bufPrint(&nb, "blocks.{d}.conv.norm.bias", .{i})),
                     .pw1_w = try self.take(p, try std.fmt.bufPrint(&nb, "blocks.{d}.conv.pw1.weight", .{i})),
                     .pw1_b = try self.take(p, try std.fmt.bufPrint(&nb, "blocks.{d}.conv.pw1.bias", .{i})),
-                    .dw_w = try self.take(p, try std.fmt.bufPrint(&nb, "blocks.{d}.conv.dw.weight", .{i})),
-                    .dw_b = try self.take(p, try std.fmt.bufPrint(&nb, "blocks.{d}.conv.dw.bias", .{i})),
+                    .dw_w = if (!spec.multiscale_conv) try self.take(p, try std.fmt.bufPrint(&nb, "blocks.{d}.conv.dw.weight", .{i})) else null,
+                    .dw_b = if (!spec.multiscale_conv) try self.take(p, try std.fmt.bufPrint(&nb, "blocks.{d}.conv.dw.bias", .{i})) else null,
+                    .dw_short_w = if (spec.multiscale_conv) try self.take(p, try std.fmt.bufPrint(&nb, "blocks.{d}.conv.dw_short.weight", .{i})) else null,
+                    .dw_short_b = if (spec.multiscale_conv) try self.take(p, try std.fmt.bufPrint(&nb, "blocks.{d}.conv.dw_short.bias", .{i})) else null,
+                    .dw_long_w = if (spec.multiscale_conv) try self.take(p, try std.fmt.bufPrint(&nb, "blocks.{d}.conv.dw_long.weight", .{i})) else null,
+                    .dw_long_b = if (spec.multiscale_conv) try self.take(p, try std.fmt.bufPrint(&nb, "blocks.{d}.conv.dw_long.bias", .{i})) else null,
                     .dw_norm_w = try self.take(p, try std.fmt.bufPrint(&nb, "blocks.{d}.conv.post_dw_norm.weight", .{i})),
                     .dw_norm_b = try self.take(p, try std.fmt.bufPrint(&nb, "blocks.{d}.conv.post_dw_norm.bias", .{i})),
                     .pw2_w = try self.take(p, try std.fmt.bufPrint(&nb, "blocks.{d}.conv.pw2.weight", .{i})),
@@ -409,6 +441,26 @@ pub const AsrV4 = struct {
                 .final_norm_w = try self.take(p, try std.fmt.bufPrint(&nb, "blocks.{d}.final_norm.weight", .{i})),
                 .final_norm_b = try self.take(p, try std.fmt.bufPrint(&nb, "blocks.{d}.final_norm.bias", .{i})),
             };
+        }
+
+        // Looped Conformer FiLM + Per-Loop LoRA weights (if num_loops > 1)
+        if (spec.num_loops > 1) {
+            self.loop_film_gamma = try self.take(p, "loop_film_gamma");
+            self.loop_film_beta = try self.take(p, "loop_film_beta");
+            const num_core = spec.num_blocks - spec.num_stem_blocks;
+            const total_lora = spec.num_loops * num_core;
+            if (spec.loop_lora_rank > 0 and p.find("loop_loras.0.down.weight") != null) {
+                self.loop_loras = try alloc.alloc(LoopLoraWeights, total_lora);
+                for (0..total_lora) |li| {
+                    self.loop_loras[li] = .{
+                        .down_w = try self.take(p, try std.fmt.bufPrint(&nb, "loop_loras.{d}.down.weight", .{li})),
+                        .up_w = try self.take(p, try std.fmt.bufPrint(&nb, "loop_loras.{d}.up.weight", .{li})),
+                    };
+                }
+            }
+        } else {
+            self.loop_film_gamma = null;
+            self.loop_film_beta = null;
         }
 
         // Output & self-conditioning heads
@@ -432,6 +484,7 @@ pub const AsrV4 = struct {
     pub fn deinit(self: *AsrV4) void {
         if (self.meta_json.len > 0) self.alloc.free(self.meta_json);
         if (self.blocks.len > 0) self.alloc.free(self.blocks);
+        if (self.loop_loras.len > 0) self.alloc.free(self.loop_loras);
         for (self.owned.items) |tensor| self.alloc.free(tensor);
         self.owned.deinit(self.alloc);
         self.* = undefined;
@@ -583,36 +636,108 @@ pub const AsrV4 = struct {
             }
         }
 
-        // 4. Conformer blocks + optional self-conditioning InterCTC
+        // 4. Conformer blocks (untied OR Depth-Conditioned Looped + Iterative Draft-and-Refine)
         const is_8x = self.spec.stem_kind == .dw_conv2d_8x;
-        for (0..self.spec.num_blocks) |idx| {
-            try self.runBlock(sc, h, T, self.blocks[idx], rope_cos, rope_sin);
+        if (self.spec.num_loops > 1) {
+            const num_stem = self.spec.num_stem_blocks;
+            const num_core = self.spec.num_blocks - num_stem;
+            const rank = self.spec.loop_lora_rank;
 
-            const is_ic = idx < 64 and ((self.spec.interctc_mask & (@as(u64, 1) << @intCast(idx))) != 0);
-            if (is_ic and self.spec.self_conditioned) {
-                const use_ph = !is_8x and self.phoneme_head_w != null and (self.text_head_w == null or (self.spec.phoneme_guides_text and idx == self.spec.first_interctc));
-                const use_tx = self.text_head_w != null and (is_8x or !self.spec.phoneme_guides_text or idx > self.spec.first_interctc or self.spec.interctc_count == 1);
+            for (0..num_stem) |s_idx| {
+                try self.runBlock(sc, h, T, self.blocks[s_idx], rope_cos, rope_sin);
+            }
 
-                if (use_ph) {
-                    if (self.sc_phoneme_w) |scw| {
-                        const Vp = self.spec.num_phoneme_classes;
-                        const ph_probs = try sc.alloc(f32, T * Vp);
-                        k_mm.linear(ph_probs, h, self.phoneme_head_w.?, self.phoneme_head_b.?, T, D, Vp);
-                        k_soft.softmax(ph_probs, T, Vp, null);
-                        const delta = try sc.alloc(f32, T * D);
-                        k_mm.linear(delta, ph_probs, scw, self.sc_phoneme_b.?, T, Vp, D);
-                        for (h, delta) |*dst, d| dst.* += d;
+            if (num_stem > 0 and !is_8x and self.phoneme_head_w != null and (self.text_head_w == null or self.spec.phoneme_guides_text)) {
+                if (self.sc_phoneme_w) |scw| {
+                    const Vp = self.spec.num_phoneme_classes;
+                    const ph_probs = try sc.alloc(f32, T * Vp);
+                    k_mm.linear(ph_probs, h, self.phoneme_head_w.?, self.phoneme_head_b.?, T, D, Vp);
+                    k_soft.softmax(ph_probs, T, Vp, null);
+                    const delta = try sc.alloc(f32, T * D);
+                    k_mm.linear(delta, ph_probs, scw, self.sc_phoneme_b.?, T, Vp, D);
+                    for (h, delta) |*dst, d| dst.* += d;
+                }
+            }
+
+            for (0..self.spec.num_loops) |r| {
+                for (0..num_core) |c_idx| {
+                    const step_idx = r * num_core + c_idx;
+                    const gamma = self.loop_film_gamma.?[step_idx * D ..][0..D];
+                    const beta = self.loop_film_beta.?[step_idx * D ..][0..D];
+                    for (0..T) |t| {
+                        const row = h[t * D ..][0..D];
+                        for (0..D) |d| {
+                            row[d] = row[d] * (1.0 + gamma[d]) + beta[d];
+                        }
+                    }
+
+                    const h_mod = if (self.loop_loras.len > 0) try sc.dupe(f32, h) else &[_]f32{};
+                    try self.runBlock(sc, h, T, self.blocks[num_stem + c_idx], rope_cos, rope_sin);
+
+                    if (self.loop_loras.len > 0) {
+                        const lora = self.loop_loras[step_idx];
+                        const l_mid = try sc.alloc(f32, T * rank);
+                        k_mm.linear(l_mid, h_mod, lora.down_w, null, T, D, rank);
+                        const l_out = try sc.alloc(f32, T * D);
+                        k_mm.linear(l_out, l_mid, lora.up_w, null, T, rank, D);
+                        for (h, l_out) |*dst, dv| dst.* += dv;
                     }
                 }
-                if (use_tx) {
-                    if (self.sc_text_w) |scw| {
-                        const Vt = self.spec.num_text_classes;
-                        const tx_probs = try sc.alloc(f32, T * Vt);
-                        k_mm.linear(tx_probs, h, self.text_head_w.?, self.text_head_b.?, T, D, Vt);
-                        k_soft.softmax(tx_probs, T, Vt, null);
-                        const delta = try sc.alloc(f32, T * D);
-                        k_mm.linear(delta, tx_probs, scw, self.sc_text_b.?, T, Vt, D);
-                        for (h, delta) |*dst, d| dst.* += d;
+
+                if (r + 1 < self.spec.num_loops and self.spec.self_conditioned) {
+                    if (self.text_head_w != null) {
+                        if (self.sc_text_w) |scw| {
+                            const Vt = self.spec.num_text_classes;
+                            const tx_probs = try sc.alloc(f32, T * Vt);
+                            k_mm.linear(tx_probs, h, self.text_head_w.?, self.text_head_b.?, T, D, Vt);
+                            k_soft.softmax(tx_probs, T, Vt, null);
+                            const delta = try sc.alloc(f32, T * D);
+                            k_mm.linear(delta, tx_probs, scw, self.sc_text_b.?, T, Vt, D);
+                            for (h, delta) |*dst, d| dst.* += d;
+                        }
+                    } else if (self.phoneme_head_w != null and !is_8x) {
+                        if (self.sc_phoneme_w) |scw| {
+                            const Vp = self.spec.num_phoneme_classes;
+                            const ph_probs = try sc.alloc(f32, T * Vp);
+                            k_mm.linear(ph_probs, h, self.phoneme_head_w.?, self.phoneme_head_b.?, T, D, Vp);
+                            k_soft.softmax(ph_probs, T, Vp, null);
+                            const delta = try sc.alloc(f32, T * D);
+                            k_mm.linear(delta, ph_probs, scw, self.sc_phoneme_b.?, T, Vp, D);
+                            for (h, delta) |*dst, d| dst.* += d;
+                        }
+                    }
+                }
+            }
+        } else {
+            for (0..self.spec.num_blocks) |idx| {
+                try self.runBlock(sc, h, T, self.blocks[idx], rope_cos, rope_sin);
+
+                const is_ic = idx < 64 and ((self.spec.interctc_mask & (@as(u64, 1) << @intCast(idx))) != 0);
+                if (is_ic and self.spec.self_conditioned) {
+                    const use_ph = !is_8x and self.phoneme_head_w != null and (self.text_head_w == null or (self.spec.phoneme_guides_text and idx == self.spec.first_interctc));
+                    const use_tx = self.text_head_w != null and (is_8x or !self.spec.phoneme_guides_text or idx > self.spec.first_interctc or self.spec.interctc_count == 1);
+
+                    if (use_ph) {
+                        if (self.sc_phoneme_w) |scw| {
+                            const Vp = self.spec.num_phoneme_classes;
+                            const ph_probs = try sc.alloc(f32, T * Vp);
+                            k_mm.linear(ph_probs, h, self.phoneme_head_w.?, self.phoneme_head_b.?, T, D, Vp);
+                            k_soft.softmax(ph_probs, T, Vp, null);
+                            const delta = try sc.alloc(f32, T * D);
+                            k_mm.linear(delta, ph_probs, scw, self.sc_phoneme_b.?, T, Vp, D);
+                            for (h, delta) |*dst, d| dst.* += d;
+                        }
+                    }
+                    if (use_tx) {
+                        if (self.sc_text_w) |scw| {
+                            const Vt = self.spec.num_text_classes;
+                            const tx_probs = try sc.alloc(f32, T * Vt);
+                            k_mm.linear(tx_probs, h, self.text_head_w.?, self.text_head_b.?, T, D, Vt);
+                            k_soft.softmax(tx_probs, T, Vt, null);
+                            const delta = try sc.alloc(f32, T * D);
+                            k_mm.linear(delta, tx_probs, scw, self.sc_text_b.?, T, Vt, D);
+                            for (h, delta) |*dst, d| dst.* += d;
+                        }
                     }
                 }
             }
@@ -778,7 +903,14 @@ pub const AsrV4 = struct {
         }
 
         const dw_ct = try sc.alloc(f32, D * T);
-        k_conv.conv1d(dw_ct, gated_ct, conv.dw_w, conv.dw_b, D, T, D, K, 1, K / 2, K / 2, 1, D);
+        if (self.spec.multiscale_conv) {
+            const half_d = D / 2;
+            const rem_d = D - half_d;
+            k_conv.conv1d(dw_ct[0 .. half_d * T], gated_ct[0 .. half_d * T], conv.dw_short_w.?, conv.dw_short_b.?, half_d, T, half_d, 7, 1, 3, 3, 1, half_d);
+            k_conv.conv1d(dw_ct[half_d * T .. D * T], gated_ct[half_d * T .. D * T], conv.dw_long_w.?, conv.dw_long_b.?, rem_d, T, rem_d, 23, 1, 11, 11, 1, rem_d);
+        } else {
+            k_conv.conv1d(dw_ct, gated_ct, conv.dw_w.?, conv.dw_b.?, D, T, D, K, 1, K / 2, K / 2, 1, D);
+        }
 
         // Transpose [D, T] -> [T, D], per-frame LayerNorm + SiLU, then Pointwise2 via SIMD linear!
         const dw_tc = try sc.alloc(f32, T * D);
