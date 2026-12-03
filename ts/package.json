@@ -5,7 +5,7 @@
   "homepage": "https://hamanlp.org",
   "repository": {
     "type": "git",
-    "url": "https://github.com/hamanlp/hama.git",
+    "url": "git+https://github.com/hamanlp/hama.git",
     "directory": "ts"
   },
   "bugs": {

@@ -1,5 +1,13 @@
 # Changelog
 
+## v1.8.0 - 2026-12-04
+
+- Added self-contained **Tiny-ASR v4 Dual-Head** inference (`ASRV4Model`, Python `hama.transcribe(...)`, Node/Bun `createASRV4()`, Browser `ASRV4Model.fromBytes(...)`) powered by the bundled **`E015` 4.68 MB INT8** 40 ms (`4×` stride) model (`11.41%` greedy / **`9.82%` LS-Clean WER** with rescoring, **`4.24%` PER**).
+- Added **HAMAPK v3** support in the Zig engine (`zig/src/pkg.zig`, `matmul.zig`, `asr_v4.zig`): fused packed `INT8` & group-wise `Q4_G32` 4-bit SIMD128 matmul kernels (zero FP32 weight expansion in RAM, ~3×–5× lower memory footprint, `~98× RT` native / `~84× RT` WASM), looped Conformer layers (`loop_lora`, `loop_anchor_gate`), and multi-scale convolutions.
+- Ported the **278 KB (`147 KB` gzip) `HWM2` Word-2g + Dual-Head Clean-IPA CTC Cross-Rescoring** engine (`CompactWordBigramLM`, span-preserving word-boundary beam search, exact CTC forward IPA rescoring) with zero external dependencies in both Python and TypeScript.
+- Added **40 ms Acoustic IPA Hotword Biasing** (`hotwords=[...]`) that snaps domain/OOV terms (`WebAssembly`, `INT8`, `SIMD`, `ONNX Runtime`, `IPA`, units/numbers, custom names) against the observed 40 ms Clean-IPA head with CTC forward posterior verification.
+- Added GitHub Actions OIDC Trusted Publishing workflow (`.github/workflows/release.yml`) for zero-token PyPI + npm releases with provenance, and validated 34 Zig tests, 94 Python tests, and 93 TypeScript/WASM tests.
+
 ## v1.7.0 - 2026-07-19
 
 - Replaced the shipped v2 phoneme ASR encoder with the v3 epoch-3 EMA Conformer from `hama-training`. The waveform ABI, 191-token vocabulary, 320-sample output-frame timing, and public APIs are unchanged.
