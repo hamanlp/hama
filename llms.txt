@@ -4,9 +4,10 @@ hama Documentation Source (LLM-Ready)
 Overview
 --------
 hama is a cross-platform inference library for:
-1. Grapheme-to-phoneme (G2P)
-2. Audio-to-phoneme ASR (CTC-based acoustic encoder)
-3. Phoneme-to-grapheme (P2G, decoder-only PrefixLM transformer)
+1. Tiny-ASR v4 Dual-Head (single-pass direct English text + 40ms Clean-IPA phonemes, with 278 KB HWM2 rescoring & 40ms IPA hotword biasing)
+2. Grapheme-to-phoneme (G2P)
+3. Audio-to-phoneme ASR (CTC-based acoustic encoder)
+4. Phoneme-to-grapheme (P2G, decoder-only PrefixLM transformer)
 
 It ships two runtimes in one monorepo:
 - Python package: `hama`
@@ -33,6 +34,12 @@ Inference engine (since v1.4.0):
   output-token attention alignments for P2G (`P2GResult.alignments`).
 - v1.7.0 ships the v3 four-block Conformer ASR (epoch-3 EMA) and changes the
   training-aligned default decode temperature to 0.95 (blank bias remains -0.1).
+- v1.8.0 introduces Tiny-ASR v4 Dual-Head (`ASRV4Model`, Python `hama.transcribe`,
+  TS `createASRV4` / `ASRV4Model.fromBytes`), shipping the 4.68 MB INT8 `E015` 40ms
+  Conformer (`9.82%` LS-Clean WER with rescoring, `4.24%` PER), fused packed INT8 &
+  Q4_G32 4-bit SIMD128 Zig kernels (zero FP32 weight expansion in RAM), the 278 KB
+  (`147 KB` gzip) `HWM2` Word-2g + Clean-IPA CTC rescorer (`en_word_10k_ipa_2gram.hwm`),
+  and 40ms acoustic IPA hotword biasing (`hotwords=[...]`).
 - The engine reproduces the previous ONNX Runtime outputs byte-for-byte on a committed
   golden corpus (`tests/fixtures/`).
 
@@ -82,19 +89,24 @@ TypeScript package layout:
 Shipped Model Assets
 -------------------
 Python and TS embed these assets under package-specific `assets/` directories:
-- `encoder.hama`          (G2P encoder weights)
-- `decoder_step.hama`     (G2P decoder-step weights)
-- `asr_waveform.hama`     (ASR waveform model weights)
-- `p2g.hama`              (P2G PrefixLM weights) + `p2g_vocab.json`
+- `asr_v4_tiny_int8.hama`    (Tiny-ASR v4 Dual-Head E015 4.68 MB INT8 40ms Conformer, embedded BPE + Clean-IPA vocabs)
+- `en_word_10k_ipa_2gram.hwm` (Hama Word Model `HWM2`, 278 KB / 147 KB gzip: 10k English words + 25k Apache-2.0 word bigrams + embedded 10k Clean-IPA lexicon for Dual-Head CTC cross-rescoring)
+- `encoder.hama`             (G2P encoder weights)
+- `decoder_step.hama`        (G2P decoder-step weights)
+- `asr_waveform.hama`        (v3 phoneme ASR waveform model weights)
+- `p2g.hama`                 (P2G PrefixLM weights) + `p2g_vocab.json`
 - `g2p_vocab.json`
-- `hama.wasm`             (TypeScript only — the engine)
+- `hama.wasm`                (TypeScript only — 192 KB / 75 KB gzip SIMD128 engine)
 
-`.hama` files are flat weight archives (parser: `zig/src/pkg.zig`). The native
-engine libraries ship under `python/src/hama/_libs/<platform>/`. G2P always uses
-the split weights (`encoder.hama` + `decoder_step.hama`); ASR uses
-`asr_waveform.hama`, which consumes `waveform` + `waveform_lengths` and produces
-`log_probs` + `out_lengths`. The shipped engine libraries/wasm contain no weights
-— `.hama` are loaded at runtime.
+`.hama` files are flat weight archives (HAMAPK v1/v2/v3, parser: `zig/src/pkg.zig`).
+`.hwm` files ("Hama Word Model", magic `HWM2`) are compact quantized word-level bigram
+language models with an embedded 10k Clean-IPA pronunciation table (`word_lm.py` /
+`word_lm.ts`) used to rescore Tiny-ASR v4 BPE beams against its own 40ms Clean-IPA head.
+The native engine libraries ship under `python/src/hama/_libs/<platform>/` (macOS
+arm64/x86_64, Linux x86_64/aarch64 glibc 2.17, Windows x86_64). G2P always uses the
+split weights (`encoder.hama` + `decoder_step.hama`); v3 phoneme ASR uses
+`asr_waveform.hama`. The shipped engine libraries/wasm contain no weights — `.hama` and
+`.hwm` files are loaded at runtime, and INT8 / Q4_G32 weights remain packed in RAM.
 
 
 Installation
@@ -249,28 +261,28 @@ Python API Reference
 
 Core exports from `hama`
 ------------------------
-- `G2PModel`
-- `G2PResult`
-- `G2PAlignment`
-- `P2GModel`
-- `P2GResult`
-- `P2GAlignment`
-- `PronunciationTerm`
-- `PronunciationMatch`
-- `PronunciationPatch`
-- `pronunciation_scan`
-- `pronunciation_replace`
-- `ASRModel`
-- `ASRResult`
-- `ASRDecodeConfig`
-- `decode_ctc_tokens`
-- `ctc_phoneme_spans`
-- `PhonemeSpan`
-- `read_wav_mono`
-- `split_text_to_jamo`
-- `join_jamo_tokens`
-- `TextTokenizer`
-- `Vocabulary`
+- `ASRV4Model`, `ASRV4Result`, `ASRV4PhonemeSpan`, `WordSpan`, `transcribe`
+- `CompactWordBigramLM`, `HotwordTerm`, `HotwordMatch`
+- `G2PModel`, `G2PResult`, `G2PAlignment`, `g2p`
+- `P2GModel`, `P2GResult`, `P2GAlignment`, `p2g`
+- `PronunciationTerm`, `PronunciationMatch`, `PronunciationPatch`, `pronunciation_scan`, `pronunciation_replace`
+- `ASRModel`, `ASRResult`, `ASRDecodeConfig`, `decode_ctc_tokens`, `ctc_phoneme_spans`, `PhonemeSpan`
+- `read_wav_mono`, `read_wav_bytes`
+- `split_text_to_jamo`, `join_jamo_tokens`
+- `TextTokenizer`, `Vocabulary`
+
+ASRV4Model (Tiny-ASR v4 Dual-Head, Python)
+------------------------------------------
+One-liner:
+```python
+import hama
+res = hama.transcribe("sample.wav", hotwords=["WebAssembly", "INT8", "SIMD", "ONNX Runtime", "IPA"])
+print(res.text, res.word_ipa, res.hotword_matches)
+```
+Constructor:
+- `ASRV4Model(model_path=None, *, beam_size=None, word_lm="auto", lm_weight=0.15, word_bonus=0.90, ipa_weight=None, hotwords=None, chunk_length_s=25.0, overlap_s=2.0)`
+- Defaults when `model_path=None`: loads bundled `E015` 4.68 MB INT8 model + 278 KB `en_word_10k_ipa_2gram.hwm` (`beam_size=12`, `ipa_weight=0.80`).
+- Returns `ASRV4Result(text, ipa, word_ipa, phonemes, words, phoneme_spans, duration_ms, hotword_matches)`.
 
 
 G2PModel
@@ -453,6 +465,7 @@ From `hama-js` (root) and subpaths:
 - `hama-js/browser` -> browser G2P + ASR + P2G runtime
 
 Core TS exports:
+- `ASRV4Model`, `createASRV4` (Node/Bun), `CompactWordBigramLM`, `HotwordTerm`, `HotwordMatch`
 - `G2PNodeModel`
 - `ASRNodeModel`
 - `P2GNodeModel`
@@ -461,6 +474,13 @@ Core TS exports:
 - `decodeCtcTokens`
 - `ctcPhonemeSpans` / `PhonemeSpan`
 - tokenizer/jamo helpers
+
+Tiny-ASR v4 (TS — Node/Bun & Browser):
+- Node/Bun: `const model = await createASRV4();` (auto-loads bundled `asr_v4_tiny_int8.hama` + `en_word_10k_ipa_2gram.hwm`),
+  then `model.transcribeWavBytes(wavBytes, { hotwords: ["WebAssembly", "SIMD"] })` or `model.transcribeWaveform(pcm, sampleRate, { hotwords })`.
+- Browser: `const model = await ASRV4Model.fromBytes(wasmBytes, modelBytes, { wordLm: hwmBytes, beamSize: 12, ipaWeight: 0.8 });`
+  then `model.transcribeWaveform(pcmFloat32, sampleRate, { hotwords })`.
+- Returns `{ text, ipa, wordIpa, phonemes, words, phonemeSpans, durationMs, hotwordMatches }`.
 
 P2G (TS):
 - `P2GNodeModel` (`hama-js/p2g`) / `P2GBrowserModel` (`hama-js/p2g/browser`)
@@ -753,6 +773,7 @@ TypeScript package (`ts/package.json`)
 Release notes
 -------------
 - See `CHANGELOG.md` for patch notes by version.
+- Automated releases run via GitHub Actions OIDC Trusted Publishing (`.github/workflows/release.yml`) on `v*` tag push (zero stored PyPI/npm tokens, with npm Sigstore provenance).
 
 
 Troubleshooting
