@@ -66,10 +66,10 @@ def _resolve_name(available: Sequence[str], primary: str, *fallbacks: str) -> st
 class G2PModel:
     def __init__(
         self,
-        model_path: Path | None = None,
-        encoder_model_path: Path | None = None,
-        decoder_step_model_path: Path | None = None,
-        vocab_path: Path | None = None,
+        model_path: str | Path | None = None,
+        encoder_model_path: str | Path | None = None,
+        decoder_step_model_path: str | Path | None = None,
+        vocab_path: str | Path | None = None,
         max_input_len: int = 128,
         max_output_len: int = 32,
         providers: Sequence[str] | None = None,
@@ -98,6 +98,18 @@ class G2PModel:
             dec_src = Path(str(model_path)) / "decoder_step.hama"
         self.encoder_session = _engine.EncoderSession(_read_hama_bytes(enc_src, "encoder.hama"))
         self.decoder_step_session = _engine.DecoderSession(_read_hama_bytes(dec_src, "decoder_step.hama"))
+
+    def close(self) -> None:
+        if getattr(self, "encoder_session", None) is not None:
+            self.encoder_session.close()
+        if getattr(self, "decoder_step_session", None) is not None:
+            self.decoder_step_session.close()
+
+    def __enter__(self) -> "G2PModel":
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.close()
 
     def __call__(
         self,

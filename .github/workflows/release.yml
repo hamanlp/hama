@@ -1,0 +1,142 @@
+name: Release hama (PyPI + npm Trusted Publishing)
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Verify builds and tests only (never publishes)"
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Build & Test (Zig + Python + TypeScript/WASM)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Verify tag matches package versions
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG_VER="${GITHUB_REF_NAME#v}"
+          PY_VER="$(python3 -c 'import tomllib; print(tomllib.load(open("python/pyproject.toml", "rb"))["project"]["version"])')"
+          TS_VER="$(python3 -c 'import json; print(json.load(open("ts/package.json"))["version"])')"
+          echo "Tag: $TAG_VER | Python: $PY_VER | TS: $TS_VER"
+          if [ "$TAG_VER" != "$PY_VER" ] || [ "$TAG_VER" != "$TS_VER" ]; then
+            echo "::error::Version mismatch! Tag=$TAG_VER, python/pyproject.toml=$PY_VER, ts/package.json=$TS_VER"
+            exit 1
+          fi
+
+      - name: Set up Zig 0.16.0
+        uses: mlugg/setup-zig@v2
+        with:
+          version: "0.16.0"
+
+      - name: Run Zig unit tests
+        working-directory: zig
+        run: zig build test
+
+      - name: Cross-compile all 5 native libhama libraries
+        run: bash tools/build_libs.sh
+
+      - name: Set up uv & Python 3.12
+        uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+
+      - name: Test & build Python package (hama)
+        working-directory: python
+        run: |
+          uv sync --extra test
+          uv run pytest
+          rm -rf dist
+          uv build
+
+      - name: Upload Python dist artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: python-dist
+          path: python/dist/
+          if-no-files-found: error
+
+      - name: Set up Bun
+        uses: oven-sh/setup-bun@v2
+
+      - name: Build WASM + TypeScript & run tests (hama-js)
+        working-directory: ts
+        run: |
+          bun install
+          bun run build
+          bun test
+
+  publish-pypi:
+    name: Publish hama to PyPI (OIDC)
+    needs: verify
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/p/hama
+    permissions:
+      id-token: write
+    steps:
+      - name: Download Python dist artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: python-dist
+          path: dist/
+
+      - name: Publish to PyPI via Trusted Publishing
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: dist/
+
+  publish-npm:
+    name: Publish hama-js to npm (OIDC)
+    needs: verify
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    environment:
+      name: npm
+      url: https://www.npmjs.com/package/hama-js
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Zig 0.16.0
+        uses: mlugg/setup-zig@v2
+        with:
+          version: "0.16.0"
+
+      - name: Set up Bun
+        uses: oven-sh/setup-bun@v2
+
+      - name: Set up Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Upgrade npm CLI (>=11.5.1 required for OIDC Trusted Publishing)
+        run: |
+          npm install -g npm@latest
+          npm --version
+
+      - name: Install TypeScript dev dependencies
+        working-directory: ts
+        run: bun install
+
+      - name: Publish to npm via Trusted Publishing with provenance
+        working-directory: ts
+        run: npm publish --provenance --access public

@@ -1,5 +1,19 @@
-import vocabData from "./assets/g2p_vocab.json";
-import p2gVocabData from "./assets/p2g_vocab.json";
+import vocabData from "./assets/g2p_vocab.json" with { type: "json" };
+import p2gVocabData from "./assets/p2g_vocab.json" with { type: "json" };
+import { readWavBytes, resampleSinc, toFloat32Mono as toFloat32MonoShared } from "./audio.js";
+export {
+  ASRV4Model,
+  CompactWordBigramLM,
+  type ASRV4InitOptions,
+  type ASRV4PhonemeSpan,
+  type ASRV4Result,
+  type ASRV4TranscribeOptions,
+  type HotwordMatch,
+  type HotwordOptions,
+  type HotwordTerm,
+  type WordSpan,
+} from "./asr_v4.js";
+export { readWavBytes } from "./audio.js";
 import { ASR_OUTPUT_FRAME_SAMPLES, ctcPhonemeSpans, type PhonemeSpan } from "./ctc.js";
 export { ctcPhonemeSpans, ASR_OUTPUT_FRAME_SAMPLES } from "./ctc.js";
 export type { PhonemeSpan } from "./ctc.js";
@@ -79,7 +93,14 @@ let defaultPronunciationBrowserModelPromise: Promise<G2PBrowserModel> | null = n
 let browserEnginePromise: Promise<HamaEngine> | null = null;
 
 const getBrowserEngine = (): Promise<HamaEngine> => {
-  if (browserEnginePromise == null) browserEnginePromise = loadWasm().then((w) => HamaEngine.fromBytes(w));
+  if (browserEnginePromise == null) {
+    browserEnginePromise = loadWasm()
+      .then((w) => HamaEngine.fromBytes(w))
+      .catch((err) => {
+        browserEnginePromise = null;
+        throw err;
+      });
+  }
   return browserEnginePromise;
 };
 
@@ -470,6 +491,9 @@ export class P2GBrowserModel {
     let tokens = (p2gVocabData as { tokens: string[] }).tokens;
     if (options.vocabUrl) {
       const res = await fetch(options.vocabUrl);
+      if (!res.ok) {
+        throw new Error(`Failed to fetch P2G vocab: ${res.status} ${res.statusText}`);
+      }
       tokens = ((await res.json()) as { tokens: string[] }).tokens;
     }
     return new P2GBrowserModel(engine, handle, tokens.map(String));
@@ -571,42 +595,8 @@ export type {
   PronunciationTerm,
 } from "./pronunciation.js";
 
-const toFloat32Mono = (waveform: readonly number[] | Float32Array): Float32Array => {
-  if (waveform instanceof Float32Array) {
-    return clampUnit(waveform);
-  }
-  if (!Array.isArray(waveform)) {
-    throw new Error("waveform must be Float32Array or number[]");
-  }
-  const out = new Float32Array(waveform.length);
-  for (let i = 0; i < waveform.length; i++) {
-    out[i] = Number(waveform[i]);
-  }
-  return clampUnit(out);
-};
+const toFloat32Mono = (waveform: readonly number[] | Float32Array): Float32Array =>
+  toFloat32MonoShared(waveform);
 
-const clampUnit = (arr: Float32Array): Float32Array => {
-  const out = new Float32Array(arr.length);
-  for (let i = 0; i < arr.length; i++) {
-    const v = arr[i];
-    out[i] = v < -1 ? -1 : v > 1 ? 1 : v;
-  }
-  return out;
-};
-
-const resampleLinear = (waveform: Float32Array, srcRate: number, dstRate: number): Float32Array => {
-  if (srcRate === dstRate) return waveform;
-  if (waveform.length === 0) return waveform;
-  const duration = (waveform.length - 1) / srcRate;
-  const dstLen = Math.max(1, Math.round(duration * dstRate) + 1);
-  const out = new Float32Array(dstLen);
-  for (let i = 0; i < dstLen; i++) {
-    const t = i / dstRate;
-    const srcPos = t * srcRate;
-    const i0 = Math.floor(srcPos);
-    const i1 = Math.min(waveform.length - 1, i0 + 1);
-    const a = srcPos - i0;
-    out[i] = waveform[i0] * (1 - a) + waveform[i1] * a;
-  }
-  return out;
-};
+const resampleLinear = (waveform: Float32Array, srcRate: number, dstRate: number): Float32Array =>
+  resampleSinc(waveform, srcRate, dstRate);

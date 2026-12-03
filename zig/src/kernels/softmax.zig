@@ -7,15 +7,20 @@ const std = @import("std");
 /// shared across rows): masked-out (false) positions get probability 0 by
 /// setting their pre-exp value to -inf, mirroring the decoder's Where+Softmax.
 pub fn softmaxRow(row: []f32, mask: ?[]const bool) void {
+    if (row.len == 0) return;
     var m: f32 = -std.math.inf(f32);
     for (row, 0..) |v, i| {
         const keep = if (mask) |mm| mm[i] else true;
         if (keep and v > m) m = v;
     }
+    if (!std.math.isFinite(m)) {
+        @memset(row, 0);
+        return;
+    }
     var sum: f32 = 0;
     for (row, 0..) |*v, i| {
         const keep = if (mask) |mm| mm[i] else true;
-        if (keep) {
+        if (keep and std.math.isFinite(v.*)) {
             const e = @exp(v.* - m);
             v.* = e;
             sum += e;
@@ -36,14 +41,22 @@ pub fn softmax(buf: []f32, rows: usize, n: usize, mask: ?[]const bool) void {
 
 /// In-place log-softmax over each row of length n: x - max - log(sum exp(x-max)).
 pub fn logSoftmaxRow(row: []f32) void {
+    if (row.len == 0) return;
     var m: f32 = -std.math.inf(f32);
     for (row) |v| {
         if (v > m) m = v;
     }
+    if (!std.math.isFinite(m)) {
+        const uni = -@log(@as(f32, @floatFromInt(row.len)));
+        @memset(row, uni);
+        return;
+    }
     var sum: f32 = 0;
-    for (row) |v| sum += @exp(v - m);
-    const lse = m + @log(sum);
-    for (row) |*v| v.* = v.* - lse;
+    for (row) |v| {
+        if (std.math.isFinite(v)) sum += @exp(v - m);
+    }
+    const lse = m + @log(@max(sum, 1e-30));
+    for (row) |*v| v.* = if (std.math.isFinite(v.*)) v.* - lse else -1e9;
 }
 
 pub fn logSoftmax(buf: []f32, rows: usize, n: usize) void {

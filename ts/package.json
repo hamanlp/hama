@@ -1,11 +1,11 @@
 {
   "name": "hama-js",
-  "version": "1.7.0",
-  "description": "G2P, phoneme-ASR, and P2G inference for Node, Bun, and browsers, powered by a self-contained WASM engine (no onnxruntime).",
-  "homepage": "https://hamalnp.org",
+  "version": "1.8.0",
+  "description": "G2P, Tiny-ASR v4 Dual-Head, phoneme-ASR, and P2G inference for Node, Bun, Cloudflare Workers, and browsers, powered by a self-contained WASM SIMD engine (no onnxruntime).",
+  "homepage": "https://hamanlp.org",
   "repository": {
     "type": "git",
-    "url": "https://github.com/hamanlp/hama.git",
+    "url": "git+https://github.com/hamanlp/hama.git",
     "directory": "ts"
   },
   "bugs": {
@@ -18,21 +18,27 @@
   "types": "dist/types/index.d.ts",
   "exports": {
     ".": {
+      "browser": "./dist/browser/browser.js",
+      "worker": "./dist/browser/browser.js",
       "import": "./dist/node/index.js",
       "types": "./dist/types/index.d.ts"
     },
     "./g2p": {
+      "browser": "./dist/browser/browser.js",
       "import": "./dist/node/index.js",
       "types": "./dist/types/index.d.ts"
     },
     "./asr": {
+      "browser": "./dist/browser/browser.js",
       "import": "./dist/node/index.js",
       "types": "./dist/types/index.d.ts"
     },
     "./p2g": {
+      "browser": "./dist/browser/browser.js",
       "import": "./dist/node/index.js",
       "types": "./dist/types/index.d.ts"
     },
+    "./wasm": "./dist/node/assets/hama.wasm",
     "./p2g/browser": {
       "import": "./dist/browser/browser.js",
       "types": "./dist/types/browser.d.ts"

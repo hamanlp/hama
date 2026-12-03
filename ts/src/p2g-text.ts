@@ -16,15 +16,28 @@ const V_COUNT = 21;
 const T_COUNT = 28;
 const N_COUNT = V_COUNT * T_COUNT;
 
-const cp = (ch: string): number => ch.codePointAt(0) ?? 0;
-const isLeadingJamo = (ch: string): boolean => cp(ch) >= L_BASE && cp(ch) < L_BASE + L_COUNT;
-const isVowelJamo = (ch: string): boolean => cp(ch) >= V_BASE && cp(ch) < V_BASE + V_COUNT;
-const isTrailingJamo = (ch: string): boolean => cp(ch) > T_BASE && cp(ch) < T_BASE + T_COUNT;
+const singleCp = (ch: string): number => {
+  if (!ch) return -1;
+  const cp0 = ch.codePointAt(0)!;
+  return ch.length === (cp0 > 0xffff ? 2 : 1) ? cp0 : -1;
+};
+const isLeadingJamo = (ch: string): boolean => {
+  const c = singleCp(ch);
+  return c >= L_BASE && c < L_BASE + L_COUNT;
+};
+const isVowelJamo = (ch: string): boolean => {
+  const c = singleCp(ch);
+  return c >= V_BASE && c < V_BASE + V_COUNT;
+};
+const isTrailingJamo = (ch: string): boolean => {
+  const c = singleCp(ch);
+  return c > T_BASE && c < T_BASE + T_COUNT;
+};
 
 const composeSyllable = (leading: string, vowel: string, trailing: string | null): string => {
-  const li = cp(leading) - L_BASE;
-  const vi = cp(vowel) - V_BASE;
-  const ti = trailing == null ? 0 : cp(trailing) - T_BASE;
+  const li = singleCp(leading) - L_BASE;
+  const vi = singleCp(vowel) - V_BASE;
+  const ti = trailing == null ? 0 : singleCp(trailing) - T_BASE;
   return String.fromCodePoint(S_BASE + li * N_COUNT + vi * T_COUNT + ti);
 };
 

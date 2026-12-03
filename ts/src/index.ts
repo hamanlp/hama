@@ -1,5 +1,6 @@
 import { HamaEngine } from "./engine.js";
 import { loadWasm, resolveModelBytes } from "./engine.node.js";
+import { ASRV4Model, type ASRV4InitOptions } from "./asr_v4.js";
 
 import {
   buildDisplayIpa,
@@ -285,7 +286,40 @@ export const pronunciationReplace = async (
 export {
   ASRNodeModel,
   decodeCtcTokens,
+  readWavBytes,
 } from "./asr.js";
+export {
+  ASRV4Model,
+  CompactWordBigramLM,
+  type ASRV4InitOptions,
+  type ASRV4PhonemeSpan,
+  type ASRV4Result,
+  type ASRV4TranscribeOptions,
+  type HotwordMatch,
+  type HotwordOptions,
+  type HotwordTerm,
+  type WordSpan,
+} from "./asr_v4.js";
+
+export interface ASRV4NodeOptions extends ASRV4InitOptions {
+  modelPath?: string;
+  wordLmPath?: string | null;
+}
+
+export const createASRV4 = async (options: ASRV4NodeOptions = {}): Promise<ASRV4Model> => {
+  const { modelPath, wordLmPath, wordLm, ...rest } = options;
+  const engine = await getEngine();
+  const modelBytes = resolveModelBytes(modelPath, "asr_v4_tiny_int8.hama");
+  let resolvedLm = wordLm;
+  if (resolvedLm === undefined && wordLmPath !== null) {
+    try {
+      resolvedLm = resolveModelBytes(wordLmPath, "en_word_10k_ipa_2gram.hwm");
+    } catch {
+      resolvedLm = undefined;
+    }
+  }
+  return new ASRV4Model(engine, modelBytes, { ...rest, wordLm: resolvedLm });
+};
 export { ctcPhonemeSpans, ASR_OUTPUT_FRAME_SAMPLES } from "./ctc.js";
 export type { PhonemeSpan } from "./ctc.js";
 export { P2GNodeModel } from "./p2g.js";

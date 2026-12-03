@@ -32,15 +32,15 @@ _MULTISPACE_RE = re.compile(r"\s+")
 
 
 def _is_leading_jamo(ch: str) -> bool:
-    return _L_BASE <= ord(ch) < _L_BASE + _L_COUNT
+    return len(ch) == 1 and (_L_BASE <= ord(ch) < _L_BASE + _L_COUNT)
 
 
 def _is_vowel_jamo(ch: str) -> bool:
-    return _V_BASE <= ord(ch) < _V_BASE + _V_COUNT
+    return len(ch) == 1 and (_V_BASE <= ord(ch) < _V_BASE + _V_COUNT)
 
 
 def _is_trailing_jamo(ch: str) -> bool:
-    return _T_BASE < ord(ch) < _T_BASE + _T_COUNT
+    return len(ch) == 1 and (_T_BASE < ord(ch) < _T_BASE + _T_COUNT)
 
 
 def _compose_syllable(leading: str, vowel: str, trailing: str | None = None) -> str:
@@ -128,8 +128,8 @@ def _read_p2g_hama(path_like) -> bytes:
 
 
 class P2GModel:
-    def __init__(self, model_path: Path | None = None, vocab_path: Path | None = None):
-        self.tokens = _load_vocab(vocab_path)
+    def __init__(self, model_path: str | Path | None = None, vocab_path: str | Path | None = None):
+        self.tokens = _load_vocab(Path(vocab_path) if vocab_path is not None else None)
         self.token2id = {t: i for i, t in enumerate(self.tokens)}
         self.pad_id = self.token2id["<pad>"]
         self.unk_id = self.token2id["<unk>"]
@@ -138,6 +138,16 @@ class P2GModel:
         self.src_id = self.token2id["<src>"]
         self.tgt_id = self.token2id["<tgt>"]
         self.session = _engine.P2gSession(_read_p2g_hama(model_path))
+
+    def close(self) -> None:
+        if getattr(self, "session", None) is not None:
+            self.session.close()
+
+    def __enter__(self) -> "P2GModel":
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.close()
 
     def __call__(self, phonemes: str | Sequence[str]) -> P2GResult:
         return self.predict(phonemes)

@@ -18,6 +18,7 @@ pub fn globalAvgPoolCT(out: []f32, x: []const f32, c: usize, time: usize) void {
 
 /// Argmax over a row of length n (first max wins; matches ONNX select_last_index=0).
 pub fn argmax(row: []const f32) usize {
+    if (row.len == 0) return 0;
     var best: usize = 0;
     var bestv: f32 = row[0];
     for (row, 0..) |v, i| {

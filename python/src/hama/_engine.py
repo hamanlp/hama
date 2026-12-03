@@ -48,26 +48,39 @@ def _candidate_paths() -> list[Path]:
     if env:
         paths.append(Path(env))
     name = _lib_filename()
-    plat = f"{platform.system().lower()}-{platform.machine().lower()}"
+    sys_low = platform.system().lower()
+    mach_low = platform.machine().lower()
+    arch_norm = {"amd64": "x86_64", "x64": "x86_64"}.get(mach_low, mach_low)
+    alt_arch = {"arm64": "aarch64", "aarch64": "arm64"}.get(arch_norm)
+
+    # Prefer local dev build in editable source checkouts if newer / present alongside _libs
+    repo = Path(__file__).resolve().parents[3]
+    dev_lib = repo / "zig" / "zig-out" / "lib" / name
+
     try:
         libs = resources.files("hama._libs")
-        paths.append(Path(str(libs.joinpath(plat, name))))
+        for arch in ([arch_norm, alt_arch] if alt_arch else [arch_norm]):
+            paths.append(Path(str(libs.joinpath(f"{sys_low}-{arch}", name))))
         paths.append(Path(str(libs.joinpath(name))))
     except (ModuleNotFoundError, FileNotFoundError):
         pass
-    repo = Path(__file__).resolve().parents[3]
-    paths.append(repo / "zig" / "zig-out" / "lib" / name)
+    paths.append(dev_lib)
     return paths
 
 
 def _load_lib():
+    fallback = None
     for p in _candidate_paths():
         try:
             if p.is_file():
-                return ctypes.CDLL(str(p))
+                lib = ctypes.CDLL(str(p))
+                if hasattr(lib, "hama_asr_v4_load"):
+                    return lib
+                if fallback is None:
+                    fallback = lib
         except OSError:
             continue
-    return None
+    return fallback
 
 
 _LIB = _load_lib()
@@ -107,6 +120,29 @@ def _bind() -> None:
     L.hama_p2g_greedy.restype = ctypes.c_int64
     L.hama_p2g_greedy_align.argtypes = [ctypes.c_void_p, c_i64, ctypes.c_int64, ctypes.c_int64, ctypes.c_int64, ctypes.c_int64, c_i64, c_i64]
     L.hama_p2g_greedy_align.restype = ctypes.c_int64
+
+    if hasattr(L, "hama_asr_v4_load"):
+        L.hama_asr_v4_load.argtypes = [ctypes.c_char_p, ctypes.c_size_t]
+        L.hama_asr_v4_load.restype = ctypes.c_void_p
+        L.hama_asr_v4_free.argtypes = [ctypes.c_void_p]
+        L.hama_asr_v4_text_vocab.argtypes = [ctypes.c_void_p]
+        L.hama_asr_v4_text_vocab.restype = ctypes.c_int64
+        L.hama_asr_v4_phoneme_vocab.argtypes = [ctypes.c_void_p]
+        L.hama_asr_v4_phoneme_vocab.restype = ctypes.c_int64
+        L.hama_asr_v4_num_text_frames.argtypes = [ctypes.c_void_p, ctypes.c_int64]
+        L.hama_asr_v4_num_text_frames.restype = ctypes.c_int64
+        L.hama_asr_v4_num_phoneme_frames.argtypes = [ctypes.c_void_p, ctypes.c_int64]
+        L.hama_asr_v4_num_phoneme_frames.restype = ctypes.c_int64
+        L.hama_asr_v4_run.argtypes = [ctypes.c_void_p, c_f32, ctypes.c_int64, c_f32, c_f32, c_i64, c_i64]
+        L.hama_asr_v4_run.restype = ctypes.c_int32
+        if hasattr(L, "hama_asr_v4_subsample_factor"):
+            L.hama_asr_v4_subsample_factor.argtypes = [ctypes.c_void_p]
+            L.hama_asr_v4_subsample_factor.restype = ctypes.c_int64
+        if hasattr(L, "hama_asr_v4_meta_ptr"):
+            L.hama_asr_v4_meta_ptr.argtypes = [ctypes.c_void_p]
+            L.hama_asr_v4_meta_ptr.restype = ctypes.c_void_p
+            L.hama_asr_v4_meta_len.argtypes = [ctypes.c_void_p]
+            L.hama_asr_v4_meta_len.restype = ctypes.c_size_t
 
 
 _bind()
@@ -163,10 +199,13 @@ class EncoderSession:
         }
         return [out[n] for n in output_names]
 
-    def __del__(self):
+    def close(self) -> None:
         if getattr(self, "_h", None) and _LIB is not None:
             _LIB.hama_encoder_free(self._h)
             self._h = None
+
+    def __del__(self):
+        self.close()
 
 
 class DecoderSession:
@@ -213,10 +252,13 @@ class DecoderSession:
         }
         return [out[n] for n in output_names]
 
-    def __del__(self):
+    def close(self) -> None:
         if getattr(self, "_h", None) and _LIB is not None:
             _LIB.hama_decoder_free(self._h)
             self._h = None
+
+    def __del__(self):
+        self.close()
 
 
 class AsrSession:
@@ -248,10 +290,13 @@ class AsrSession:
         }
         return [out[n] for n in output_names]
 
-    def __del__(self):
+    def close(self) -> None:
         if getattr(self, "_h", None) and _LIB is not None:
             _LIB.hama_asr_free(self._h)
             self._h = None
+
+    def __del__(self):
+        self.close()
 
 
 class P2gSession:
@@ -288,7 +333,74 @@ class P2gSession:
             raise RuntimeError("hama_p2g_greedy_align failed")
         return out[:n].tolist(), align[:n].tolist()
 
-    def __del__(self):
+    def close(self) -> None:
         if getattr(self, "_h", None) and _LIB is not None:
             _LIB.hama_p2g_free(self._h)
             self._h = None
+
+    def __del__(self):
+        self.close()
+
+
+class AsrV4Session:
+    """Native Zig Tiny-ASR v4 Dual-Head session (FP16 or per-channel INT8 .hama bundle)."""
+
+    def __init__(self, data: bytes):
+        if _LIB is None or not hasattr(_LIB, "hama_asr_v4_load"):
+            raise RuntimeError("libhama with Tiny-ASR v4 support not available")
+        self._h = _LIB.hama_asr_v4_load(data, len(data))
+        if not self._h:
+            raise RuntimeError("hama_asr_v4_load failed")
+        self.text_vocab = int(_LIB.hama_asr_v4_text_vocab(self._h))
+        self.phoneme_vocab = int(_LIB.hama_asr_v4_phoneme_vocab(self._h))
+        self.subsample_factor = (
+            int(_LIB.hama_asr_v4_subsample_factor(self._h))
+            if hasattr(_LIB, "hama_asr_v4_subsample_factor")
+            else 8
+        )
+
+    def meta_bytes(self) -> bytes:
+        if not getattr(self, "_h", None) or not hasattr(_LIB, "hama_asr_v4_meta_ptr"):
+            return b""
+        ptr = _LIB.hama_asr_v4_meta_ptr(self._h)
+        n = int(_LIB.hama_asr_v4_meta_len(self._h))
+        if not ptr or n <= 0:
+            return b""
+        return ctypes.string_at(ptr, n)
+
+    def forward(self, waveform: np.ndarray) -> dict[str, np.ndarray]:
+        if not getattr(self, "_h", None):
+            raise RuntimeError("AsrV4Session is closed")
+        wav = np.ascontiguousarray(waveform, dtype=np.float32).reshape(-1)
+        N = wav.shape[0]
+        nt = int(_LIB.hama_asr_v4_num_text_frames(self._h, N))
+        np_f = int(_LIB.hama_asr_v4_num_phoneme_frames(self._h, N))
+        out_t = np.empty(max(1, nt * self.text_vocab), dtype=np.float32) if self.text_vocab > 0 and nt > 0 else None
+        out_p = np.empty(max(1, np_f * self.phoneme_vocab), dtype=np.float32) if self.phoneme_vocab > 0 and np_f > 0 else None
+        ot = ctypes.c_int64(0)
+        op = ctypes.c_int64(0)
+        rc = _LIB.hama_asr_v4_run(
+            self._h,
+            wav.ctypes.data_as(c_f32) if N > 0 else ctypes.cast(0, c_f32),
+            N,
+            out_t.ctypes.data_as(c_f32) if out_t is not None else ctypes.cast(0, c_f32),
+            out_p.ctypes.data_as(c_f32) if out_p is not None else ctypes.cast(0, c_f32),
+            ctypes.byref(ot),
+            ctypes.byref(op),
+        )
+        if rc != 0:
+            raise RuntimeError("hama_asr_v4_run failed")
+        res: dict[str, np.ndarray] = {}
+        if out_t is not None:
+            res["text_log_probs"] = out_t[: ot.value * self.text_vocab].reshape(ot.value, self.text_vocab)
+        if out_p is not None:
+            res["phoneme_log_probs"] = out_p[: op.value * self.phoneme_vocab].reshape(op.value, self.phoneme_vocab)
+        return res
+
+    def close(self) -> None:
+        if getattr(self, "_h", None) and _LIB is not None:
+            _LIB.hama_asr_v4_free(self._h)
+            self._h = None
+
+    def __del__(self):
+        self.close()
