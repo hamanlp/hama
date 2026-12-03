@@ -26,6 +26,11 @@ from .asr_v4 import (
     ASRV4Result,
     WordSpan,
 )
+from .word_lm import (
+    CompactWordBigramLM,
+    HotwordMatch,
+    HotwordTerm,
+)
 from .inference import G2PAlignment, G2PModel, G2PResult
 from .jamo import join_jamo_tokens, split_text_to_jamo
 from .p2g import P2GAlignment, P2GModel, P2GResult
@@ -80,12 +85,13 @@ def transcribe(
     *,
     sample_rate: int | None = None,
     model_path: str | Path | None = None,
+    hotwords: list[str | HotwordTerm] | None = None,
 ) -> ASRV4Result:
-    """One-line Tiny-ASR v4 Dual-Head transcription (returns `.text`, `.ipa`, `.words`, `.phoneme_spans`)."""
+    """One-line Tiny-ASR v4 Dual-Head transcription (returns `.text`, `.ipa`, `.words`, `.phoneme_spans`, `.hotword_matches`)."""
     key = str(model_path or "__default__")
     if key not in _DEFAULT_ASR_V4:
         _DEFAULT_ASR_V4[key] = ASRV4Model(model_path=model_path)
-    return _DEFAULT_ASR_V4[key].transcribe(audio, sample_rate=sample_rate)
+    return _DEFAULT_ASR_V4[key].transcribe(audio, sample_rate=sample_rate, hotwords=hotwords)
 
 
 __all__ = [
@@ -120,6 +126,9 @@ __all__ = [
     "ASRV4PhonemeSpan",
     "ASRV4Result",
     "WordSpan",
+    "CompactWordBigramLM",
+    "HotwordTerm",
+    "HotwordMatch",
     "transcribe",
     "TextTokenizer",
     "Vocabulary",

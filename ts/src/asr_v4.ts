@@ -1,8 +1,23 @@
 // Universal Tiny-ASR v4 Dual-Head model (Direct English BPE Text + 40ms Clean-IPA Phonemes).
 // Works identically in Node.js, Bun, Browsers, and Cloudflare Workers from a single `.hama` bundle.
+// Supports HWM2 Word-2g + Dual-Head Clean-IPA CTC cross-rescoring and 40ms acoustic IPA hotwords.
 
 import { readWavBytes, resampleSinc, toFloat32Mono } from "./audio.js";
 import { HamaEngine } from "./engine.js";
+import {
+  CompactWordBigramLM,
+  ctcWordBeamNbest,
+  DEFAULT_PHONE_TO_ID,
+  rescoreCandidatesWithIpa,
+  snapHotwordsWithIpa,
+  type HotwordMatch,
+  type HotwordOptions,
+  type HotwordTerm,
+  type WordBeamSpan,
+} from "./word_lm.js";
+
+export type { HotwordMatch, HotwordOptions, HotwordTerm } from "./word_lm.js";
+export { CompactWordBigramLM } from "./word_lm.js";
 
 export interface WordSpan {
   word: string;
@@ -26,6 +41,8 @@ export interface ASRV4Result {
   words: WordSpan[];
   phonemeSpans: ASRV4PhonemeSpan[];
   durationMs: number;
+  /** Any domain hotwords snapped via the 40ms Clean-IPA head. */
+  hotwordMatches: HotwordMatch[];
 }
 
 export interface ASRV4InitOptions {
@@ -33,8 +50,27 @@ export interface ASRV4InitOptions {
   phonemeTokens?: readonly string[];
   chunkLengthSec?: number;
   overlapSec?: number;
-  /** CTC prefix beam width (`1` = greedy default, `8` = blank-skipping prefix beam search). */
+  /** CTC prefix beam width (`1` = greedy default, `12` when `wordLm` is supplied). */
   beamSize?: number;
+  /** Optional HWM2 Word-Level Bigram LM + embedded 10k Clean-IPA lexicon (`en_word_10k_ipa_2gram.hwm`). */
+  wordLm?: CompactWordBigramLM | Uint8Array | ArrayBuffer | null;
+  /** Word-bigram LM weight (default: `0.15`). */
+  lmWeight?: number;
+  /** Per-word insertion bonus for Word-2g beam search (default: `0.90`). */
+  wordBonus?: number;
+  /** Dual-Head Clean-IPA CTC cross-rescoring weight (default: `0.80` when `wordLm` or `beamSize > 1`, else `0`). */
+  ipaWeight?: number;
+  /** Default domain/OOV hotwords snapped via 40ms acoustic IPA matching + CTC posterior verification. */
+  hotwords?: ReadonlyArray<string | HotwordTerm>;
+  hotwordOptions?: HotwordOptions;
+}
+
+export interface ASRV4TranscribeOptions {
+  /** Per-call hotwords (overrides instance default hotwords if provided). */
+  hotwords?: ReadonlyArray<string | HotwordTerm>;
+  hotwordOptions?: HotwordOptions;
+  beamSize?: number;
+  ipaWeight?: number;
 }
 
 interface CtcRun {
@@ -87,6 +123,14 @@ const collapseCtcRuns = (
   }
   return runs;
 };
+
+const spansToCtcRuns = (spans: readonly WordBeamSpan[], offsetMs: number, frameMs: number): CtcRun[] =>
+  spans.map((s) => ({
+    tok: s.tok,
+    startMs: offsetMs + s.startF * frameMs,
+    endMs: offsetMs + s.endF * frameMs,
+    prob: Math.min(1, Math.max(0, Math.exp(Math.min(0, s.peakLp)))),
+  }));
 
 const decodeBpeWords = (runs: readonly CtcRun[], textTokens: readonly string[]): { text: string; words: WordSpan[] } => {
   const pieces: string[] = [];
@@ -167,144 +211,6 @@ const decodeCleanIpa = (
   };
 };
 
-const logAdd = (a: number, b: number): number => {
-  if (a === -Infinity) return b;
-  if (b === -Infinity) return a;
-  return a > b ? a + Math.log1p(Math.exp(b - a)) : b + Math.log1p(Math.exp(a - b));
-};
-
-interface BeamSpan {
-  tok: number;
-  startF: number;
-  endF: number;
-  peakLp: number;
-}
-
-interface BeamState {
-  ids: number[];
-  pb: number;
-  pnb: number;
-  spans: BeamSpan[];
-}
-
-const beamCtcRuns = (
-  logProbs: Float32Array,
-  frames: number,
-  vocab: number,
-  blankId: number,
-  offsetMs: number,
-  frameMs: number,
-  beamSize: number,
-  topk = 8,
-  blankSkipProb = 0.97,
-): CtcRun[] => {
-  if (beamSize <= 1) return collapseCtcRuns(logProbs, frames, vocab, blankId, offsetMs, frameMs);
-  if (frames <= 0 || vocab <= 0 || logProbs.length === 0) return [];
-
-  const k = Math.min(topk, vocab);
-  const blankSkipLp = Math.log(blankSkipProb);
-  let beams = new Map<string, BeamState>([
-    ["", { ids: [], pb: 0, pnb: -Infinity, spans: [] }],
-  ]);
-
-  const topIdx = new Int32Array(k);
-  const topVal = new Float32Array(k);
-
-  for (let t = 0; t < frames; t++) {
-    const base = t * vocab;
-    const lpBlank = logProbs[base + blankId];
-    if (lpBlank >= blankSkipLp) {
-      for (const st of beams.values()) {
-        st.pb = logAdd(st.pb, st.pnb) + lpBlank;
-        st.pnb = -Infinity;
-      }
-      continue;
-    }
-
-    // Find top-k candidate indices in O(V * k) without allocations
-    topVal.fill(-Infinity);
-    topIdx.fill(0);
-    for (let c = 0; c < vocab; c++) {
-      const v = logProbs[base + c];
-      if (v > topVal[k - 1]) {
-        let pos = k - 1;
-        while (pos > 0 && v > topVal[pos - 1]) {
-          topVal[pos] = topVal[pos - 1];
-          topIdx[pos] = topIdx[pos - 1];
-          pos--;
-        }
-        topVal[pos] = v;
-        topIdx[pos] = c;
-      }
-    }
-
-    const next = new Map<string, BeamState>();
-    const merge = (key: string, ids: number[], addPb: number, addPnb: number, spans: BeamSpan[]) => {
-      const cur = next.get(key);
-      if (!cur) {
-        next.set(key, { ids, pb: addPb, pnb: addPnb, spans });
-      } else {
-        if (logAdd(addPb, addPnb) > logAdd(cur.pb, cur.pnb)) cur.spans = spans;
-        cur.pb = logAdd(cur.pb, addPb);
-        cur.pnb = logAdd(cur.pnb, addPnb);
-      }
-    };
-
-    for (const [key, st] of beams.entries()) {
-      const pTot = logAdd(st.pb, st.pnb);
-      merge(key, st.ids, pTot + lpBlank, -Infinity, st.spans);
-      const lastTok = st.ids.length > 0 ? st.ids[st.ids.length - 1] : -1;
-
-      for (let j = 0; j < k; j++) {
-        const c = topIdx[j];
-        if (c === blankId) continue;
-        const lpC = topVal[j];
-        if (c === lastTok) {
-          if (st.pnb > -Infinity) {
-            const upd = st.spans.slice();
-            const last = upd[upd.length - 1];
-            upd[upd.length - 1] = { tok: last.tok, startF: last.startF, endF: t + 1, peakLp: Math.max(last.peakLp, lpC) };
-            merge(key, st.ids, -Infinity, st.pnb + lpC, upd);
-          }
-          if (st.pb > -Infinity) {
-            const extKey = key ? `${key},${c}` : `${c}`;
-            merge(extKey, [...st.ids, c], -Infinity, st.pb + lpC, [...st.spans, { tok: c, startF: t, endF: t + 1, peakLp: lpC }]);
-          }
-        } else {
-          const extKey = key ? `${key},${c}` : `${c}`;
-          merge(extKey, [...st.ids, c], -Infinity, pTot + lpC, [...st.spans, { tok: c, startF: t, endF: t + 1, peakLp: lpC }]);
-        }
-      }
-    }
-
-    if (next.size > beamSize) {
-      const ranked = [...next.entries()]
-        .sort((a, b) => logAdd(b[1].pb, b[1].pnb) - logAdd(a[1].pb, a[1].pnb))
-        .slice(0, beamSize);
-      beams = new Map(ranked);
-    } else {
-      beams = next;
-    }
-  }
-
-  let best: BeamState | null = null;
-  let bestScore = -Infinity;
-  for (const st of beams.values()) {
-    const sc = logAdd(st.pb, st.pnb);
-    if (sc > bestScore) {
-      bestScore = sc;
-      best = st;
-    }
-  }
-  if (!best) return [];
-  return best.spans.map((s) => ({
-    tok: s.tok,
-    startMs: offsetMs + s.startF * frameMs,
-    endMs: offsetMs + s.endF * frameMs,
-    prob: Math.min(1, Math.max(0, Math.exp(Math.min(0, s.peakLp)))),
-  }));
-};
-
 export class ASRV4Model {
   private readonly engine: HamaEngine;
   private handle: number;
@@ -315,11 +221,18 @@ export class ASRV4Model {
   private readonly textTokens: string[];
   private readonly textBlankId: number;
   private readonly phonemeTokens: string[];
+  private readonly phoneToId: Map<string, number>;
   private readonly phonemeWbId: number;
   private readonly phonemeBlankId: number;
   private readonly chunkLengthSec: number;
   private readonly overlapSec: number;
   private readonly beamSize: number;
+  private readonly wordLm: CompactWordBigramLM | null;
+  private readonly lmWeight: number;
+  private readonly wordBonus: number;
+  private readonly ipaWeight: number;
+  private readonly defaultHotwords: ReadonlyArray<string | HotwordTerm>;
+  private readonly defaultHotwordOptions: HotwordOptions;
 
   constructor(engine: HamaEngine, modelBytes: Uint8Array, options: ASRV4InitOptions = {}) {
     this.engine = engine;
@@ -345,9 +258,31 @@ export class ASRV4Model {
       ? meta.phoneme_blank_id
       : Math.max(0, this.phonemeTokens.length - 1);
 
+    const p2i = new Map<string, number>();
+    for (let i = 0; i < this.phonemeTokens.length; i++) {
+      const p = this.phonemeTokens[i];
+      if (p && p !== "<blank>" && p !== "<wb>" && p !== "<pad>" && p !== "<unk>") {
+        p2i.set(p, i);
+      }
+    }
+    this.phoneToId = p2i.size > 0 ? p2i : new Map(DEFAULT_PHONE_TO_ID);
+
+    if (options.wordLm instanceof CompactWordBigramLM) {
+      this.wordLm = options.wordLm;
+    } else if (options.wordLm instanceof Uint8Array || options.wordLm instanceof ArrayBuffer) {
+      this.wordLm = CompactWordBigramLM.fromBytes(options.wordLm);
+    } else {
+      this.wordLm = null;
+    }
+
     this.chunkLengthSec = options.chunkLengthSec ?? 25.0;
     this.overlapSec = options.overlapSec ?? 2.0;
-    this.beamSize = Math.max(1, Math.floor(options.beamSize ?? 1));
+    this.beamSize = Math.max(1, Math.floor(options.beamSize ?? (this.wordLm ? 12 : 1)));
+    this.lmWeight = options.lmWeight ?? 0.15;
+    this.wordBonus = options.wordBonus ?? 0.9;
+    this.ipaWeight = options.ipaWeight ?? (this.wordLm ? 0.8 : 0.0);
+    this.defaultHotwords = options.hotwords ?? [];
+    this.defaultHotwordOptions = options.hotwordOptions ?? {};
   }
 
   static async fromBytes(
@@ -371,14 +306,52 @@ export class ASRV4Model {
     this.dispose();
   }
 
-  transcribeWavBytes(wavBytes: Uint8Array): ASRV4Result {
+  private decodeTextChunk(
+    textLogProbs: Float32Array,
+    textFrames: number,
+    textVocab: number,
+    phonemeLogProbs: Float32Array | null,
+    phonemeFrames: number,
+    phonemeVocab: number,
+    offsetMs: number,
+    beamSize: number,
+    ipaWeight: number,
+  ): CtcRun[] {
+    if (beamSize <= 1 && !this.wordLm) {
+      return collapseCtcRuns(textLogProbs, textFrames, textVocab, this.textBlankId, offsetMs, this.textFrameMs);
+    }
+    const cands = ctcWordBeamNbest(textLogProbs, textFrames, textVocab, this.textBlankId, this.textTokens, {
+      wordLm: this.wordLm,
+      lmWeight: this.lmWeight,
+      wordBonus: this.wordBonus,
+      beamSize,
+    });
+    const best =
+      phonemeLogProbs && ipaWeight > 0 && phonemeFrames > 0
+        ? rescoreCandidatesWithIpa(
+            cands,
+            phonemeLogProbs,
+            phonemeFrames,
+            phonemeVocab,
+            this.phonemeBlankId,
+            this.phonemeWbId,
+            this.phoneToId,
+            this.wordLm,
+            ipaWeight,
+          )
+        : cands[0];
+    return best ? spansToCtcRuns(best.spans, offsetMs, this.textFrameMs) : [];
+  }
+
+  transcribeWavBytes(wavBytes: Uint8Array, options: ASRV4TranscribeOptions = {}): ASRV4Result {
     const { waveform, sampleRate } = readWavBytes(wavBytes);
-    return this.transcribeWaveform(waveform, sampleRate);
+    return this.transcribeWaveform(waveform, sampleRate, options);
   }
 
   transcribeWaveform(
     waveform: readonly number[] | Float32Array | Float64Array | Int16Array,
     sampleRate: number = 16000,
+    options: ASRV4TranscribeOptions = {},
   ): ASRV4Result {
     if (this.handle === 0) throw new Error("ASRV4Model has been disposed");
     const mono = toFloat32Mono(waveform);
@@ -386,21 +359,53 @@ export class ASRV4Model {
     const nSamples = resampled.length;
     const durationMs = Math.round((1000 * nSamples) / this.sampleRate * 10) / 10;
     if (nSamples === 0) {
-      return { text: "", ipa: "", wordIpa: "", phonemes: [], words: [], phonemeSpans: [], durationMs: 0 };
+      return {
+        text: "",
+        ipa: "",
+        wordIpa: "",
+        phonemes: [],
+        words: [],
+        phonemeSpans: [],
+        durationMs: 0,
+        hotwordMatches: [],
+      };
     }
+
+    const beamSize = Math.max(1, Math.floor(options.beamSize ?? this.beamSize));
+    const ipaWeight = options.ipaWeight ?? this.ipaWeight;
+    const hotwords = options.hotwords ?? this.defaultHotwords;
+    const hotwordOpts = options.hotwordOptions ?? this.defaultHotwordOptions;
 
     const maxChunk = Math.max(this.sampleRate * 5, Math.round(this.chunkLengthSec * this.sampleRate));
     const overlap = Math.max(0, Math.min(Math.floor(maxChunk / 3), Math.round(this.overlapSec * this.sampleRate)));
 
     const tRuns: CtcRun[] = [];
     const pRuns: CtcRun[] = [];
+    let singlePhLogProbs: Float32Array | null = null;
+    let singlePhFrames = 0;
+    let singlePhVocab = 0;
 
     if (nSamples <= maxChunk) {
       const out = this.engine.asrV4Run(this.handle, resampled);
       if (out.textLogProbs) {
-        tRuns.push(...beamCtcRuns(out.textLogProbs, out.textFrames, out.textVocab, this.textBlankId, 0, this.textFrameMs, this.beamSize));
+        tRuns.push(
+          ...this.decodeTextChunk(
+            out.textLogProbs,
+            out.textFrames,
+            out.textVocab,
+            out.phonemeLogProbs,
+            out.phonemeFrames,
+            out.phonemeVocab,
+            0,
+            beamSize,
+            ipaWeight,
+          ),
+        );
       }
       if (out.phonemeLogProbs) {
+        singlePhLogProbs = out.phonemeLogProbs;
+        singlePhFrames = out.phonemeFrames;
+        singlePhVocab = out.phonemeVocab;
         pRuns.push(...collapseCtcRuns(out.phonemeLogProbs, out.phonemeFrames, out.phonemeVocab, this.phonemeBlankId, 0, this.phonemeFrameMs));
       }
     } else {
@@ -416,7 +421,17 @@ export class ASRV4Model {
 
         const out = this.engine.asrV4Run(this.handle, chunk);
         if (out.textLogProbs) {
-          for (const r of beamCtcRuns(out.textLogProbs, out.textFrames, out.textVocab, this.textBlankId, offsetMs, this.textFrameMs, this.beamSize)) {
+          for (const r of this.decodeTextChunk(
+            out.textLogProbs,
+            out.textFrames,
+            out.textVocab,
+            out.phonemeLogProbs,
+            out.phonemeFrames,
+            out.phonemeVocab,
+            offsetMs,
+            beamSize,
+            ipaWeight,
+          )) {
             const mid = 0.5 * (r.startMs + r.endMs);
             if (mid >= keepStartMs && mid < keepEndMs) tRuns.push(r);
           }
@@ -432,11 +447,32 @@ export class ASRV4Model {
       }
     }
 
-    const { text, words } = this.textTokens.length > 0 ? decodeBpeWords(tRuns, this.textTokens) : { text: "", words: [] };
+    let { text, words } = this.textTokens.length > 0 ? decodeBpeWords(tRuns, this.textTokens) : { text: "", words: [] };
     const { phonemes, ipa, wordIpa, phonemeSpans } = this.phonemeTokens.length > 0
       ? decodeCleanIpa(pRuns, this.phonemeTokens, this.phonemeWbId)
       : { phonemes: [], ipa: "", wordIpa: "", phonemeSpans: [] };
 
-    return { text, ipa, wordIpa, phonemes, words, phonemeSpans, durationMs };
+    let hotwordMatches: HotwordMatch[] = [];
+    if (hotwords.length > 0 && words.length > 0) {
+      const snapped = snapHotwordsWithIpa(
+        words,
+        phonemeSpans,
+        singlePhLogProbs,
+        singlePhFrames,
+        singlePhVocab,
+        this.phonemeFrameMs,
+        this.phonemeBlankId,
+        this.phoneToId,
+        this.phonemeTokens,
+        hotwords,
+        this.wordLm,
+        hotwordOpts,
+      );
+      text = snapped.text;
+      words = snapped.words;
+      hotwordMatches = snapped.matches;
+    }
+
+    return { text, ipa, wordIpa, phonemes, words, phonemeSpans, durationMs, hotwordMatches };
   }
 }

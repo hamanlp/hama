@@ -1,25 +1,36 @@
-"""High-level user-facing Tiny-ASR v4 Dual-Head runtime (Direct Subword Text + Clean IPA).
+"""High-level user-facing Tiny-ASR v4 Dual-Head runtime (Direct Subword Text + 40ms Clean IPA).
 
-Loads self-contained `.hama` v4 bundles (FP16 or per-channel INT8) powered by `libhama`:
+Loads self-contained `.hama` v4 bundles (FP16, per-channel INT8, or group-wise Q4_G32) powered by `libhama`:
   - Zero external tokenizer/vocab dependencies (reads embedded `__meta.json` directly).
   - Decodes BOTH direct English BPE text (`▁` subword detokenization) AND 40ms Clean-IPA phonemes.
+  - Supports self-contained 278 KB `HWM2` Word-2g + Dual-Head Clean-IPA CTC Cross-Rescoring (9.8% LS-Clean WER on E015).
+  - Supports 40ms Clean-IPA acoustic hotword snapping with CTC posterior verification for OOV/domain terms.
   - Emits blank-bounded `WordSpan` and `ASRV4PhonemeSpan` timestamps + geometric-mean confidence.
   - Automatically chunks long audio (`>25s`) with overlap stitching so podcasts/meetings work seamlessly.
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from importlib import resources
 import json
 import math
 from pathlib import Path
-from typing import List, Sequence
+from typing import Any, List, Mapping, Optional, Sequence
 
 import numpy as np
 
 from . import _engine
 from .asr import _resample_bandlimited, _to_float32_mono, read_wav_bytes, read_wav_mono
+from .word_lm import (
+    CompactWordBigramLM,
+    DEFAULT_PHONE_TO_ID,
+    HotwordMatch,
+    HotwordTerm,
+    ctc_word_beam_nbest,
+    rescore_candidates_with_ipa,
+    snap_hotwords_with_ipa,
+)
 
 
 @dataclass
@@ -47,6 +58,7 @@ class ASRV4Result:
     words: List[WordSpan]
     phoneme_spans: List[ASRV4PhonemeSpan]
     duration_ms: float
+    hotword_matches: List[HotwordMatch] = field(default_factory=list)
 
 
 def _read_v4_hama_bytes(model: str | Path | bytes | None) -> bytes:
@@ -56,13 +68,42 @@ def _read_v4_hama_bytes(model: str | Path | bytes | None) -> bytes:
         p = Path(str(model))
         if p.exists():
             return p.read_bytes()
-    # Fallback to packaged asset if bundled
     try:
         return resources.files("hama.assets").joinpath("asr_v4_tiny_int8.hama").read_bytes()
     except FileNotFoundError as exc:
         raise FileNotFoundError(
             "No default `asr_v4_tiny_int8.hama` asset found; pass `model_path='/path/to/model.hama'`."
         ) from exc
+
+
+def _resolve_word_lm(
+    word_lm: CompactWordBigramLM | str | Path | bytes | bool | None,
+    *,
+    using_default_model: bool,
+) -> Optional[CompactWordBigramLM]:
+    if word_lm is False or word_lm is None:
+        return None
+    if isinstance(word_lm, CompactWordBigramLM):
+        return word_lm
+    if isinstance(word_lm, (bytes, bytearray, memoryview)):
+        return CompactWordBigramLM.from_bytes(word_lm)
+    if word_lm == "auto":
+        if not using_default_model:
+            return None
+        try:
+            return CompactWordBigramLM.from_bytes(
+                resources.files("hama.assets").joinpath("en_word_10k_ipa_2gram.hwm").read_bytes()
+            )
+        except FileNotFoundError:
+            return None
+    if word_lm is True or word_lm == "default":
+        return CompactWordBigramLM.from_bytes(
+            resources.files("hama.assets").joinpath("en_word_10k_ipa_2gram.hwm").read_bytes()
+        )
+    p = Path(str(word_lm))
+    if not p.exists():
+        raise FileNotFoundError(f"Word LM file not found: {p}")
+    return CompactWordBigramLM.from_bytes(p.read_bytes())
 
 
 def _collapse_ctc_runs(
@@ -89,6 +130,17 @@ def _collapse_ctc_runs(
             runs.append((tok, offset_ms + i * frame_ms, offset_ms + j * frame_ms, prob))
         i = j
     return runs
+
+
+def _spans_to_runs(
+    spans: Sequence[tuple[int, int, int, float]],
+    offset_ms: float,
+    frame_ms: float,
+) -> List[tuple[int, float, float, float]]:
+    return [
+        (tok, offset_ms + s * frame_ms, offset_ms + e * frame_ms, float(min(1.0, max(0.0, math.exp(min(0.0, pk))))))
+        for tok, s, e, pk in spans
+    ]
 
 
 def _decode_bpe_words(
@@ -160,103 +212,6 @@ def _decode_clean_ipa(
     return phonemes, " ".join(phonemes), " | ".join(" ".join(w) for w in words), spans
 
 
-def _log_add(a: float, b: float) -> float:
-    if a == -math.inf:
-        return b
-    if b == -math.inf:
-        return a
-    if a > b:
-        return a + math.log1p(math.exp(b - a))
-    return b + math.log1p(math.exp(a - b))
-
-
-def _beam_ctc_runs(
-    log_probs: np.ndarray,
-    blank_id: int,
-    offset_ms: float,
-    frame_ms: float,
-    beam_size: int = 8,
-    topk_tokens: int = 8,
-    blank_skip_prob: float = 0.97,
-) -> List[tuple[int, float, float, float]]:
-    """Zero-byte blank-skipping CTC prefix beam search returning `(token_id, start_ms, end_ms, prob)` runs."""
-    if log_probs.size == 0:
-        return []
-    if beam_size <= 1:
-        return _collapse_ctc_runs(log_probs, blank_id, offset_ms, frame_ms)
-
-    T, V = int(log_probs.shape[0]), int(log_probs.shape[1])
-    k = min(topk_tokens, V)
-    blank_skip_lp = math.log(blank_skip_prob)
-
-    # prefix (tuple[int, ...]) -> (p_blank, p_non_blank, spans tuple[(tok, start_f, end_f, peak_lp), ...])
-    beams: dict[tuple[int, ...], tuple[float, float, tuple[tuple[int, int, int, float], ...]]] = {
-        (): (0.0, -math.inf, ()),
-    }
-
-    for t in range(T):
-        row = log_probs[t]
-        lp_blank = float(row[blank_id])
-        if lp_blank >= blank_skip_lp:
-            beams = {
-                pref: (_log_add(pb, pnb) + lp_blank, -math.inf, spans)
-                for pref, (pb, pnb, spans) in beams.items()
-            }
-            continue
-
-        cand_ids = np.argpartition(row, -k)[-k:]
-        next_beams: dict[tuple[int, ...], tuple[float, float, tuple[tuple[int, int, int, float], ...]]] = {}
-
-        def _merge(
-            pref: tuple[int, ...],
-            add_pb: float,
-            add_pnb: float,
-            spans: tuple[tuple[int, int, int, float], ...],
-        ) -> None:
-            cur = next_beams.get(pref)
-            if cur is None:
-                next_beams[pref] = (add_pb, add_pnb, spans)
-            else:
-                # Keep spans from whichever branch currently carries higher probability mass
-                best_spans = spans if _log_add(add_pb, add_pnb) > _log_add(cur[0], cur[1]) else cur[2]
-                next_beams[pref] = (_log_add(cur[0], add_pb), _log_add(cur[1], add_pnb), best_spans)
-
-        for pref, (pb, pnb, spans) in beams.items():
-            p_tot = _log_add(pb, pnb)
-            _merge(pref, p_tot + lp_blank, -math.inf, spans)
-            last_tok = pref[-1] if pref else -1
-            for cid_np in cand_ids:
-                c = int(cid_np)
-                if c == blank_id:
-                    continue
-                lp_c = float(row[c])
-                if c == last_tok:
-                    if pnb > -math.inf:
-                        lt, ls, _, lpk = spans[-1]
-                        upd = spans[:-1] + ((lt, ls, t + 1, max(lpk, lp_c)),)
-                        _merge(pref, -math.inf, pnb + lp_c, upd)
-                    if pb > -math.inf:
-                        _merge(pref + (c,), -math.inf, pb + lp_c, spans + ((c, t, t + 1, lp_c),))
-                else:
-                    _merge(pref + (c,), -math.inf, p_tot + lp_c, spans + ((c, t, t + 1, lp_c),))
-
-        if len(next_beams) > beam_size:
-            ranked = sorted(
-                next_beams.items(),
-                key=lambda kv: _log_add(kv[1][0], kv[1][1]),
-                reverse=True,
-            )[:beam_size]
-            beams = dict(ranked)
-        else:
-            beams = next_beams
-
-    best_spans = max(beams.items(), key=lambda kv: _log_add(kv[1][0], kv[1][1]))[1][2]
-    return [
-        (tok, offset_ms + s * frame_ms, offset_ms + e * frame_ms, float(min(1.0, max(0.0, math.exp(min(0.0, pk))))))
-        for tok, s, e, pk in best_spans
-    ]
-
-
 class ASRV4Model:
     """Tiny-ASR v4 Dual-Head inference model (English Text + 40ms Clean IPA)."""
 
@@ -268,7 +223,12 @@ class ASRV4Model:
         phoneme_tokens: Sequence[str] | None = None,
         chunk_length_s: float = 25.0,
         overlap_s: float = 2.0,
-        beam_size: int = 1,
+        beam_size: int | None = None,
+        word_lm: CompactWordBigramLM | str | Path | bytes | bool | None = "auto",
+        lm_weight: float = 0.15,
+        word_bonus: float = 0.90,
+        ipa_weight: float | None = None,
+        hotwords: Sequence[str | HotwordTerm | Mapping[str, Any]] | None = None,
     ):
         raw_bytes = _read_v4_hama_bytes(model_path)
         self.session = _engine.AsrV4Session(raw_bytes)
@@ -279,7 +239,6 @@ class ASRV4Model:
         self.spec = meta.get("spec") or {}
         self.subsample_factor = int(self.session.subsample_factor)
         self.text_frame_ms = 1000.0 * (160.0 * self.subsample_factor) / float(self.sample_rate)
-        # 8x stem upsamples phoneme head 2x to 40ms when phoneme_up_conv is present
         ph_sub = 4 if self.subsample_factor == 8 else self.subsample_factor
         self.phoneme_frame_ms = 1000.0 * (160.0 * ph_sub) / float(self.sample_rate)
 
@@ -289,9 +248,21 @@ class ASRV4Model:
         self.phoneme_wb_id: int = int(meta.get("phoneme_wb_id", max(0, self.session.phoneme_vocab - 2)))
         self.phoneme_blank_id: int = int(meta.get("phoneme_blank_id", self.session.phoneme_vocab - 1))
 
+        p2i = {
+            p: i
+            for i, p in enumerate(self.phoneme_tokens)
+            if p and p not in ("<blank>", "<wb>", "<pad>", "<unk>")
+        }
+        self.phone_to_id = p2i if p2i else dict(DEFAULT_PHONE_TO_ID)
+
+        self.word_lm = _resolve_word_lm(word_lm, using_default_model=(model_path is None))
         self.chunk_length_s = float(chunk_length_s)
         self.overlap_s = float(overlap_s)
-        self.beam_size = max(1, int(beam_size))
+        self.beam_size = max(1, int(beam_size if beam_size is not None else (12 if self.word_lm is not None else 1)))
+        self.lm_weight = float(lm_weight)
+        self.word_bonus = float(word_bonus)
+        self.ipa_weight = float(ipa_weight if ipa_weight is not None else (0.80 if self.word_lm is not None else 0.0))
+        self.hotwords: List[str | HotwordTerm | Mapping[str, Any]] = list(hotwords) if hotwords else []
 
     def close(self) -> None:
         if getattr(self, "session", None) is not None:
@@ -307,26 +278,76 @@ class ASRV4Model:
         self,
         audio: str | Path | bytes | np.ndarray,
         sample_rate: int | None = None,
+        *,
+        hotwords: Sequence[str | HotwordTerm | Mapping[str, Any]] | None = None,
     ) -> ASRV4Result:
-        return self.transcribe(audio, sample_rate=sample_rate)
+        return self.transcribe(audio, sample_rate=sample_rate, hotwords=hotwords)
 
-    def transcribe_file(self, wav_path: str | Path) -> ASRV4Result:
+    def _decode_text_chunk(
+        self,
+        text_log_probs: np.ndarray,
+        phoneme_log_probs: Optional[np.ndarray],
+        offset_ms: float,
+        beam_size: int,
+        ipa_weight: float,
+    ) -> List[tuple[int, float, float, float]]:
+        if beam_size <= 1 and self.word_lm is None:
+            return _collapse_ctc_runs(text_log_probs, self.text_blank_id, offset_ms, self.text_frame_ms)
+        cands = ctc_word_beam_nbest(
+            text_log_probs,
+            self.text_blank_id,
+            self.text_tokens,
+            word_lm=self.word_lm,
+            lm_weight=self.lm_weight,
+            word_bonus=self.word_bonus,
+            beam_size=beam_size,
+        )
+        if phoneme_log_probs is not None and ipa_weight > 0.0 and phoneme_log_probs.shape[0] > 0:
+            _, _, best_spans = rescore_candidates_with_ipa(
+                cands,
+                phoneme_log_probs,
+                self.phoneme_blank_id,
+                self.phoneme_wb_id,
+                self.phone_to_id,
+                self.word_lm,
+                ipa_weight=ipa_weight,
+            )
+        else:
+            best_spans = cands[0][2] if cands else ()
+        return _spans_to_runs(best_spans, offset_ms, self.text_frame_ms)
+
+    def transcribe_file(
+        self,
+        wav_path: str | Path,
+        *,
+        hotwords: Sequence[str | HotwordTerm | Mapping[str, Any]] | None = None,
+    ) -> ASRV4Result:
         wav, sr = read_wav_mono(wav_path)
-        return self.transcribe_waveform(wav, sr)
+        return self.transcribe_waveform(wav, sr, hotwords=hotwords)
 
     def transcribe(
         self,
         audio: str | Path | bytes | np.ndarray,
         sample_rate: int | None = None,
+        *,
+        hotwords: Sequence[str | HotwordTerm | Mapping[str, Any]] | None = None,
     ) -> ASRV4Result:
         if isinstance(audio, (str, Path)):
-            return self.transcribe_file(audio)
+            return self.transcribe_file(audio, hotwords=hotwords)
         if isinstance(audio, (bytes, bytearray, memoryview)):
             wav, sr = read_wav_bytes(audio)
-            return self.transcribe_waveform(wav, sr)
-        return self.transcribe_waveform(audio, int(sample_rate or self.sample_rate))
+            return self.transcribe_waveform(wav, sr, hotwords=hotwords)
+        return self.transcribe_waveform(audio, int(sample_rate or self.sample_rate), hotwords=hotwords)
 
-    def transcribe_waveform(self, waveform: np.ndarray, sample_rate: int = 16000) -> ASRV4Result:
+    def transcribe_waveform(
+        self,
+        waveform: np.ndarray,
+        sample_rate: int = 16000,
+        *,
+        hotwords: Sequence[str | HotwordTerm | Mapping[str, Any]] | None = None,
+        beam_size: int | None = None,
+        ipa_weight: float | None = None,
+    ) -> ASRV4Result:
         mono = _to_float32_mono(waveform)
         if int(sample_rate) != self.sample_rate:
             mono = _resample_bandlimited(mono, int(sample_rate), self.sample_rate)
@@ -335,19 +356,26 @@ class ASRV4Model:
         if n_samples == 0:
             return ASRV4Result(text="", ipa="", word_ipa="", phonemes=[], words=[], phoneme_spans=[], duration_ms=0.0)
 
+        bs = max(1, int(beam_size if beam_size is not None else self.beam_size))
+        iw = float(ipa_weight if ipa_weight is not None else self.ipa_weight)
+        active_hotwords = list(hotwords) if hotwords is not None else self.hotwords
+
         max_chunk = max(self.sample_rate * 5, int(round(self.chunk_length_s * self.sample_rate)))
         overlap = max(0, min(max_chunk // 3, int(round(self.overlap_s * self.sample_rate))))
 
+        single_ph_lp: Optional[np.ndarray] = None
         if n_samples <= max_chunk:
             out = self.session.forward(mono)
+            ph_lp = out.get("phoneme_log_probs")
+            single_ph_lp = ph_lp
             t_runs = (
-                _beam_ctc_runs(out["text_log_probs"], self.text_blank_id, 0.0, self.text_frame_ms, beam_size=self.beam_size)
+                self._decode_text_chunk(out["text_log_probs"], ph_lp, 0.0, bs, iw)
                 if "text_log_probs" in out
                 else []
             )
             p_runs = (
-                _collapse_ctc_runs(out["phoneme_log_probs"], self.phoneme_blank_id, 0.0, self.phoneme_frame_ms)
-                if "phoneme_log_probs" in out
+                _collapse_ctc_runs(ph_lp, self.phoneme_blank_id, 0.0, self.phoneme_frame_ms)
+                if ph_lp is not None
                 else []
             )
         else:
@@ -364,13 +392,14 @@ class ASRV4Model:
                 keep_end_ms = duration_ms + 1000.0 if end >= n_samples else (1000.0 * end / float(self.sample_rate)) - half_ov_ms
 
                 out = self.session.forward(chunk)
+                ph_lp = out.get("phoneme_log_probs")
                 if "text_log_probs" in out:
-                    for r in _beam_ctc_runs(out["text_log_probs"], self.text_blank_id, offset_ms, self.text_frame_ms, beam_size=self.beam_size):
+                    for r in self._decode_text_chunk(out["text_log_probs"], ph_lp, offset_ms, bs, iw):
                         mid = 0.5 * (r[1] + r[2])
                         if keep_start_ms <= mid < keep_end_ms:
                             t_runs.append(r)
-                if "phoneme_log_probs" in out:
-                    for r in _collapse_ctc_runs(out["phoneme_log_probs"], self.phoneme_blank_id, offset_ms, self.phoneme_frame_ms):
+                if ph_lp is not None:
+                    for r in _collapse_ctc_runs(ph_lp, self.phoneme_blank_id, offset_ms, self.phoneme_frame_ms):
                         mid = 0.5 * (r[1] + r[2])
                         if keep_start_ms <= mid < keep_end_ms:
                             p_runs.append(r)
@@ -384,6 +413,21 @@ class ASRV4Model:
             if self.phoneme_tokens
             else ([], "", "", [])
         )
+
+        hw_matches: List[HotwordMatch] = []
+        if active_hotwords and words:
+            text, words, hw_matches = snap_hotwords_with_ipa(
+                words,
+                ph_spans,
+                single_ph_lp,
+                self.phoneme_frame_ms,
+                self.phoneme_blank_id,
+                self.phone_to_id,
+                self.phoneme_tokens,
+                active_hotwords,
+                self.word_lm,
+            )
+
         return ASRV4Result(
             text=text,
             ipa=ipa,
@@ -392,4 +436,5 @@ class ASRV4Model:
             words=words,
             phoneme_spans=ph_spans,
             duration_ms=duration_ms,
+            hotword_matches=hw_matches,
         )

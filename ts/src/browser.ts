@@ -1,7 +1,18 @@
 import vocabData from "./assets/g2p_vocab.json" with { type: "json" };
 import p2gVocabData from "./assets/p2g_vocab.json" with { type: "json" };
 import { readWavBytes, resampleSinc, toFloat32Mono as toFloat32MonoShared } from "./audio.js";
-export { ASRV4Model, type ASRV4InitOptions, type ASRV4PhonemeSpan, type ASRV4Result, type WordSpan } from "./asr_v4.js";
+export {
+  ASRV4Model,
+  CompactWordBigramLM,
+  type ASRV4InitOptions,
+  type ASRV4PhonemeSpan,
+  type ASRV4Result,
+  type ASRV4TranscribeOptions,
+  type HotwordMatch,
+  type HotwordOptions,
+  type HotwordTerm,
+  type WordSpan,
+} from "./asr_v4.js";
 export { readWavBytes } from "./audio.js";
 import { ASR_OUTPUT_FRAME_SAMPLES, ctcPhonemeSpans, type PhonemeSpan } from "./ctc.js";
 export { ctcPhonemeSpans, ASR_OUTPUT_FRAME_SAMPLES } from "./ctc.js";

@@ -1,7 +1,7 @@
 [project]
 name = "hama"
-version = "1.7.0"
-description = "Cross-platform G2P, phoneme-ASR, and P2G inference, powered by a self-contained Zig engine (no onnxruntime)."
+version = "1.8.0"
+description = "Cross-platform G2P, Tiny-ASR v4 Dual-Head (Text + 40ms Clean IPA), phoneme-ASR, and P2G inference, powered by a self-contained Zig SIMD engine (no onnxruntime)."
 readme = "README.md"
 requires-python = ">=3.9"
 license = {text = "Apache-2.0"}
@@ -59,7 +59,7 @@ where = ["src"]
 # Ship the converted `.hama` weight packages, vocab, and the prebuilt native
 # engine libraries (one per platform under _libs/<platform>/).
 "hama" = ["py.typed"]
-"hama.assets" = ["*.hama", "*.json"]
+"hama.assets" = ["*.hama", "*.json", "*.hwm"]
 "hama._libs" = ["*/libhama.*", "*/hama.dll"]
 
 [tool.pytest.ini_options]
