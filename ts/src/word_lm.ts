@@ -1,4 +1,4 @@
-// Self-contained HWM2 Word-Level Bigram LM (~278 KB / ~147 KB gzip),
+// Self-contained HWM2 Word-Level Bigram LM (e.g. 50k words / 150k bigrams, 1.52 MiB / 823 KB gzip),
 // Dual-Head Clean-IPA CTC Cross-Rescoring, and 40ms Acoustic IPA Hotword Snapping.
 // Zero external dependencies — works identically in Node, Bun, Workers, and Browsers.
 
@@ -460,7 +460,7 @@ export class CompactWordBigramLM {
       }
       return out;
     }
-    // Simple morphological suffix stem check against 10k lexicon
+    // Simple morphological suffix stem check against lexicon
     for (const [suf, addPhones] of [
       ["ing", ["ɪ", "ŋ"]],
       ["ed", ["d"]],

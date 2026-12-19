@@ -16,10 +16,10 @@ import {
 const ASSETS_DIR = path.resolve(import.meta.dir, "../src/assets");
 
 describe("HWM2 Word-2g + Dual-Head Clean-IPA Rescoring & Hotwords", () => {
-  test("loads bundled en_word_10k_ipa_2gram.hwm and scores words", () => {
-    const raw = fs.readFileSync(path.join(ASSETS_DIR, "en_word_10k_ipa_2gram.hwm"));
+  test("loads bundled en_word_50k_ipa_2gram.hwm and scores words", () => {
+    const raw = fs.readFileSync(path.join(ASSETS_DIR, "en_word_50k_ipa_2gram.hwm"));
     const lm = CompactWordBigramLM.fromBytes(raw);
-    expect(lm.words.length).toBe(10_000);
+    expect(lm.words.length).toBe(50_000);
     const r = lm.scoreWord(CompactWordBigramLM.BOS_ID, "the");
     expect(r.isInVocab).toBe(true);
     expect(r.logp).toBeLessThan(0);
@@ -42,7 +42,7 @@ describe("HWM2 Word-2g + Dual-Head Clean-IPA Rescoring & Hotwords", () => {
   });
 
   test("snaps OOV tech terms via 40ms IPA with zero false positives on normal speech", () => {
-    const raw = fs.readFileSync(path.join(ASSETS_DIR, "en_word_10k_ipa_2gram.hwm"));
+    const raw = fs.readFileSync(path.join(ASSETS_DIR, "en_word_50k_ipa_2gram.hwm"));
     const lm = CompactWordBigramLM.fromBytes(raw);
     const hotwords = ["WebAssembly", "INT8", "SIMD", "ONNX Runtime", "IPA", "4.7 MB", "40 ms", "192 KB"];
     const idToPhone = [...CLEAN_EN_IPA_PHONES, "<wb>", "<blank>"];
@@ -145,7 +145,7 @@ describe("HWM2 Word-2g + Dual-Head Clean-IPA Rescoring & Hotwords", () => {
     expect(plain.text).toBe("a single red car drove down the quiet road today");
   });
 
-  test("createASRV4 loads bundled E015 INT8 (4x stride) + HWM2 out of the box", async () => {
+  test("createASRV4 loads bundled E022 INT4 (4x stride) + 50k HWM2 out of the box", async () => {
     const model = await createASRV4();
     try {
       expect(model).toBeInstanceOf(ASRV4Model);

@@ -52,13 +52,13 @@ export interface ASRV4InitOptions {
   overlapSec?: number;
   /** CTC prefix beam width (`1` = greedy default, `12` when `wordLm` is supplied). */
   beamSize?: number;
-  /** Optional HWM2 Word-Level Bigram LM + embedded 10k Clean-IPA lexicon (`en_word_10k_ipa_2gram.hwm`). */
+  /** Optional HWM2 Word-Level Bigram LM + embedded 50k Clean-IPA lexicon (`en_word_50k_ipa_2gram.hwm`). */
   wordLm?: CompactWordBigramLM | Uint8Array | ArrayBuffer | null;
   /** Word-bigram LM weight (default: `0.15`). */
   lmWeight?: number;
   /** Per-word insertion bonus for Word-2g beam search (default: `0.90`). */
   wordBonus?: number;
-  /** Dual-Head Clean-IPA CTC cross-rescoring weight (default: `0.80` when `wordLm` or `beamSize > 1`, else `0`). */
+  /** Dual-Head Clean-IPA CTC cross-rescoring weight (default: `0.65` when `wordLm` is supplied, else `0`). */
   ipaWeight?: number;
   /** Default domain/OOV hotwords snapped via 40ms acoustic IPA matching + CTC posterior verification. */
   hotwords?: ReadonlyArray<string | HotwordTerm>;
@@ -280,7 +280,7 @@ export class ASRV4Model {
     this.beamSize = Math.max(1, Math.floor(options.beamSize ?? (this.wordLm ? 12 : 1)));
     this.lmWeight = options.lmWeight ?? 0.15;
     this.wordBonus = options.wordBonus ?? 0.9;
-    this.ipaWeight = options.ipaWeight ?? (this.wordLm ? 0.8 : 0.0);
+    this.ipaWeight = options.ipaWeight ?? (this.wordLm ? 0.65 : 0.0);
     this.defaultHotwords = options.hotwords ?? [];
     this.defaultHotwordOptions = options.hotwordOptions ?? {};
   }

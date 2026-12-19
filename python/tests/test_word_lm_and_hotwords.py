@@ -15,17 +15,17 @@ from hama.word_lm import (
 
 
 def _load_default_hwm() -> CompactWordBigramLM:
-    data = resources.files("hama.assets").joinpath("en_word_10k_ipa_2gram.hwm").read_bytes()
+    data = resources.files("hama.assets").joinpath("en_word_50k_ipa_2gram.hwm").read_bytes()
     return CompactWordBigramLM.from_bytes(data)
 
 
 def test_hwm2_binary_loads_and_scores() -> None:
     lm = _load_default_hwm()
-    assert len(lm.words) == 10_000
-    assert len(lm.bigrams) == 25_000
+    assert len(lm.words) == 50_000
+    assert len(lm.bigrams) == 150_000
     lp_the, wid_the, iv = lm.score_word(lm.BOS_ID, "the")
     assert iv and wid_the >= 0 and lp_the < 0.0
-    # Embedded 10k Clean-IPA lexicon lookup + rule fallback
+    # Embedded 50k Clean-IPA lexicon lookup + rule fallback
     ipa_ids = lm.text_to_ipa_ids("carrots and bruised potatoes")
     assert len(ipa_ids) > 10 and 43 in ipa_ids
 
@@ -137,10 +137,11 @@ def test_40ms_ipa_hotword_snapping_and_no_false_positives() -> None:
     assert plain_text == "a single red car drove down the quiet road today"
 
 
-def test_default_bundled_e015_model_loads_and_runs() -> None:
+def test_default_bundled_e022_model_loads_and_runs() -> None:
     with hama.ASRV4Model() as m:
         assert m.subsample_factor == 4
         assert m.word_lm is not None
+        assert len(m.word_lm.words) == 50_000
         assert m.beam_size == 12
         silence = np.zeros((16000,), dtype=np.float32)
         res = m.transcribe_waveform(silence, 16000, hotwords=["WebAssembly", "SIMD"])

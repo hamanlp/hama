@@ -309,11 +309,11 @@ export interface ASRV4NodeOptions extends ASRV4InitOptions {
 export const createASRV4 = async (options: ASRV4NodeOptions = {}): Promise<ASRV4Model> => {
   const { modelPath, wordLmPath, wordLm, ...rest } = options;
   const engine = await getEngine();
-  const modelBytes = resolveModelBytes(modelPath, "asr_v4_tiny_int8.hama");
+  const modelBytes = resolveModelBytes(modelPath, "asr_v4_int4.hama");
   let resolvedLm = wordLm;
   if (resolvedLm === undefined && wordLmPath !== null) {
     try {
-      resolvedLm = resolveModelBytes(wordLmPath, "en_word_10k_ipa_2gram.hwm");
+      resolvedLm = resolveModelBytes(wordLmPath, "en_word_50k_ipa_2gram.hwm");
     } catch {
       resolvedLm = undefined;
     }
