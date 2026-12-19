@@ -294,7 +294,7 @@ class HotwordMatch:
 
 
 class CompactWordBigramLM:
-    """Self-contained quantized Word-Level Bigram LM + embedded 10k Clean-IPA lexicon (`HWM2`)."""
+    """Self-contained quantized Word-Level Bigram LM + embedded Clean-IPA lexicon (`HWM2`)."""
 
     MAGIC = b"HWM2"
     BOS_ID = 0xFFFF

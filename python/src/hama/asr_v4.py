@@ -3,7 +3,7 @@
 Loads self-contained `.hama` v4 bundles (FP16, per-channel INT8, or group-wise Q4_G32) powered by `libhama`:
   - Zero external tokenizer/vocab dependencies (reads embedded `__meta.json` directly).
   - Decodes BOTH direct English BPE text (`▁` subword detokenization) AND 40ms Clean-IPA phonemes.
-  - Supports self-contained 278 KB `HWM2` Word-2g + Dual-Head Clean-IPA CTC Cross-Rescoring (9.8% LS-Clean WER on E015).
+  - Supports self-contained `HWM2` Word-2g + Dual-Head Clean-IPA CTC Cross-Rescoring (3.90% LS-Clean WER on E022 with 50k HWM2).
   - Supports 40ms Clean-IPA acoustic hotword snapping with CTC posterior verification for OOV/domain terms.
   - Emits blank-bounded `WordSpan` and `ASRV4PhonemeSpan` timestamps + geometric-mean confidence.
   - Automatically chunks long audio (`>25s`) with overlap stitching so podcasts/meetings work seamlessly.
@@ -69,10 +69,10 @@ def _read_v4_hama_bytes(model: str | Path | bytes | None) -> bytes:
         if p.exists():
             return p.read_bytes()
     try:
-        return resources.files("hama.assets").joinpath("asr_v4_tiny_int8.hama").read_bytes()
+        return resources.files("hama.assets").joinpath("asr_v4_int4.hama").read_bytes()
     except FileNotFoundError as exc:
         raise FileNotFoundError(
-            "No default `asr_v4_tiny_int8.hama` asset found; pass `model_path='/path/to/model.hama'`."
+            "No default `asr_v4_int4.hama` asset found; pass `model_path='/path/to/model.hama'`."
         ) from exc
 
 
@@ -92,13 +92,13 @@ def _resolve_word_lm(
             return None
         try:
             return CompactWordBigramLM.from_bytes(
-                resources.files("hama.assets").joinpath("en_word_10k_ipa_2gram.hwm").read_bytes()
+                resources.files("hama.assets").joinpath("en_word_50k_ipa_2gram.hwm").read_bytes()
             )
         except FileNotFoundError:
             return None
     if word_lm is True or word_lm == "default":
         return CompactWordBigramLM.from_bytes(
-            resources.files("hama.assets").joinpath("en_word_10k_ipa_2gram.hwm").read_bytes()
+            resources.files("hama.assets").joinpath("en_word_50k_ipa_2gram.hwm").read_bytes()
         )
     p = Path(str(word_lm))
     if not p.exists():
@@ -261,7 +261,7 @@ class ASRV4Model:
         self.beam_size = max(1, int(beam_size if beam_size is not None else (12 if self.word_lm is not None else 1)))
         self.lm_weight = float(lm_weight)
         self.word_bonus = float(word_bonus)
-        self.ipa_weight = float(ipa_weight if ipa_weight is not None else (0.80 if self.word_lm is not None else 0.0))
+        self.ipa_weight = float(ipa_weight if ipa_weight is not None else (0.65 if self.word_lm is not None else 0.0))
         self.hotwords: List[str | HotwordTerm | Mapping[str, Any]] = list(hotwords) if hotwords else []
 
     def close(self) -> None:

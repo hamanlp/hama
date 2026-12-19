@@ -1,5 +1,13 @@
 # Changelog
 
+## v1.9.0 - 2026-12-19
+
+- Upgraded the bundled **Tiny-ASR v4 Dual-Head** model from `E015` (4.68 MB INT8) to **`E022` (`asr_v4_int4.hama`, 8.60 MiB `Q4_G32` INT4)** — a 4-loop (`18` effective-layer, `d=384`) Looped Conformer with per-loop FiLM, LoRA, acoustic anchor gating, and multi-scale convolutions, trained on `11,409h` of permissive audio with dual-teacher ensemble distillation (`parakeet-ctc-1.1b` + `0.6b`).
+  - **LibriSpeech Clean WER:** **`3.90%`** with bundled `50k` `HWM2` rescoring (`4.71%` greedy INT4 with **0.00% 4-bit PTQ drop**), down from `9.82%` in `v1.8.0`.
+  - **LibriSpeech Other WER:** **`8.89%`** (`10.21%` greedy) | **AMI Meetings WER:** **`16.20%`** (`18.28%` greedy) | **8-Domain Macro WER:** **`13.76%`** | **LS-Clean IPA PER:** **`1.98%`**.
+- Upgraded the bundled `HWM2` rescorer from `10k` words / `25k` bigrams (`en_word_10k_ipa_2gram.hwm`) to **`en_word_50k_ipa_2gram.hwm`** (`1.52 MiB` / `823 KB` gzip: `50k` English words, `150k` bigrams, and embedded `50k` Clean-IPA pronunciation lexicon). Old `E015` and `10k` assets are removed from the packages.
+- Zero breaking changes: existing `ASRV4Model`, `hama.transcribe`, `createASRV4`, G2P, v3 phoneme ASR, and P2G APIs remain unchanged, and the `v1.8.0` Zig native libraries and `hama.wasm` run `E022` `Q4_G32` looped inference with bit-exact Python ↔ WASM parity.
+
 ## v1.8.0 - 2026-12-04
 
 - Added self-contained **Tiny-ASR v4 Dual-Head** inference (`ASRV4Model`, Python `hama.transcribe(...)`, Node/Bun `createASRV4()`, Browser `ASRV4Model.fromBytes(...)`) powered by the bundled **`E015` 4.68 MB INT8** 40 ms (`4×` stride) model (`11.41%` greedy / **`9.82%` LS-Clean WER** with rescoring, **`4.24%` PER**).

@@ -1,6 +1,6 @@
 [project]
 name = "hama"
-version = "1.8.0"
+version = "1.9.0"
 description = "Cross-platform G2P, Tiny-ASR v4 Dual-Head (Text + 40ms Clean IPA), phoneme-ASR, and P2G inference, powered by a self-contained Zig SIMD engine (no onnxruntime)."
 readme = "README.md"
 requires-python = ">=3.9"

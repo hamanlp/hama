@@ -4,7 +4,7 @@ hama Documentation Source (LLM-Ready)
 Overview
 --------
 hama is a cross-platform inference library for:
-1. Tiny-ASR v4 Dual-Head (single-pass direct English text + 40ms Clean-IPA phonemes, with 278 KB HWM2 rescoring & 40ms IPA hotword biasing)
+1. Tiny-ASR v4 Dual-Head (single-pass direct English text + 40ms Clean-IPA phonemes, with 50k HWM2 rescoring & 40ms IPA hotword biasing)
 2. Grapheme-to-phoneme (G2P)
 3. Audio-to-phoneme ASR (CTC-based acoustic encoder)
 4. Phoneme-to-grapheme (P2G, decoder-only PrefixLM transformer)
@@ -35,11 +35,14 @@ Inference engine (since v1.4.0):
 - v1.7.0 ships the v3 four-block Conformer ASR (epoch-3 EMA) and changes the
   training-aligned default decode temperature to 0.95 (blank bias remains -0.1).
 - v1.8.0 introduces Tiny-ASR v4 Dual-Head (`ASRV4Model`, Python `hama.transcribe`,
-  TS `createASRV4` / `ASRV4Model.fromBytes`), shipping the 4.68 MB INT8 `E015` 40ms
-  Conformer (`9.82%` LS-Clean WER with rescoring, `4.24%` PER), fused packed INT8 &
-  Q4_G32 4-bit SIMD128 Zig kernels (zero FP32 weight expansion in RAM), the 278 KB
-  (`147 KB` gzip) `HWM2` Word-2g + Clean-IPA CTC rescorer (`en_word_10k_ipa_2gram.hwm`),
-  and 40ms acoustic IPA hotword biasing (`hotwords=[...]`).
+  TS `createASRV4` / `ASRV4Model.fromBytes`), fused packed INT8 & Q4_G32 4-bit
+  SIMD128 Zig kernels (zero FP32 weight expansion in RAM), `HWM2` Word-2g + Clean-IPA
+  CTC cross-rescoring, and 40ms acoustic IPA hotword biasing (`hotwords=[...]`).
+- v1.9.0 upgrades the bundled Tiny-ASR v4 model to `E022` (`asr_v4_int4.hama`, 8.60 MiB
+  `Q4_G32` INT4 4-loop / 18-effective-layer Conformer: `3.90%` LS-Clean WER with 50k
+  rescoring, `4.71%` greedy with `0.00%` 4-bit PTQ drop, `8.89%` LS-Other, `16.20%` AMI,
+  `1.98%` PER) and upgrades the bundled `HWM2` rescorer to `en_word_50k_ipa_2gram.hwm`
+  (1.52 MiB / 823 KB gzip: 50k words + 150k bigrams + embedded 50k Clean-IPA lexicon).
 - The engine reproduces the previous ONNX Runtime outputs byte-for-byte on a committed
   golden corpus (`tests/fixtures/`).
 
@@ -89,8 +92,8 @@ TypeScript package layout:
 Shipped Model Assets
 -------------------
 Python and TS embed these assets under package-specific `assets/` directories:
-- `asr_v4_tiny_int8.hama`    (Tiny-ASR v4 Dual-Head E015 4.68 MB INT8 40ms Conformer, embedded BPE + Clean-IPA vocabs)
-- `en_word_10k_ipa_2gram.hwm` (Hama Word Model `HWM2`, 278 KB / 147 KB gzip: 10k English words + 25k Apache-2.0 word bigrams + embedded 10k Clean-IPA lexicon for Dual-Head CTC cross-rescoring)
+- `asr_v4_int4.hama`         (Tiny-ASR v4 Dual-Head E022 8.60 MiB Q4_G32 INT4 4-loop 40ms Conformer, embedded BPE + Clean-IPA vocabs)
+- `en_word_50k_ipa_2gram.hwm` (Hama Word Model `HWM2`, 1.52 MiB / 823 KB gzip: 50k English words + 150k word bigrams + embedded 50k Clean-IPA lexicon for Dual-Head CTC cross-rescoring)
 - `encoder.hama`             (G2P encoder weights)
 - `decoder_step.hama`        (G2P decoder-step weights)
 - `asr_waveform.hama`        (v3 phoneme ASR waveform model weights)
@@ -100,7 +103,7 @@ Python and TS embed these assets under package-specific `assets/` directories:
 
 `.hama` files are flat weight archives (HAMAPK v1/v2/v3, parser: `zig/src/pkg.zig`).
 `.hwm` files ("Hama Word Model", magic `HWM2`) are compact quantized word-level bigram
-language models with an embedded 10k Clean-IPA pronunciation table (`word_lm.py` /
+language models with an embedded Clean-IPA pronunciation table (`word_lm.py` /
 `word_lm.ts`) used to rescore Tiny-ASR v4 BPE beams against its own 40ms Clean-IPA head.
 The native engine libraries ship under `python/src/hama/_libs/<platform>/` (macOS
 arm64/x86_64, Linux x86_64/aarch64 glibc 2.17, Windows x86_64). G2P always uses the
@@ -281,7 +284,7 @@ print(res.text, res.word_ipa, res.hotword_matches)
 ```
 Constructor:
 - `ASRV4Model(model_path=None, *, beam_size=None, word_lm="auto", lm_weight=0.15, word_bonus=0.90, ipa_weight=None, hotwords=None, chunk_length_s=25.0, overlap_s=2.0)`
-- Defaults when `model_path=None`: loads bundled `E015` 4.68 MB INT8 model + 278 KB `en_word_10k_ipa_2gram.hwm` (`beam_size=12`, `ipa_weight=0.80`).
+- Defaults when `model_path=None`: loads bundled `E022` 8.60 MiB INT4 model + 1.52 MiB `en_word_50k_ipa_2gram.hwm` (`beam_size=12`, `ipa_weight=0.65`).
 - Returns `ASRV4Result(text, ipa, word_ipa, phonemes, words, phoneme_spans, duration_ms, hotword_matches)`.
 
 
@@ -476,9 +479,9 @@ Core TS exports:
 - tokenizer/jamo helpers
 
 Tiny-ASR v4 (TS — Node/Bun & Browser):
-- Node/Bun: `const model = await createASRV4();` (auto-loads bundled `asr_v4_tiny_int8.hama` + `en_word_10k_ipa_2gram.hwm`),
+- Node/Bun: `const model = await createASRV4();` (auto-loads bundled `asr_v4_int4.hama` + `en_word_50k_ipa_2gram.hwm`),
   then `model.transcribeWavBytes(wavBytes, { hotwords: ["WebAssembly", "SIMD"] })` or `model.transcribeWaveform(pcm, sampleRate, { hotwords })`.
-- Browser: `const model = await ASRV4Model.fromBytes(wasmBytes, modelBytes, { wordLm: hwmBytes, beamSize: 12, ipaWeight: 0.8 });`
+- Browser: `const model = await ASRV4Model.fromBytes(wasmBytes, modelBytes, { wordLm: hwmBytes, beamSize: 12, ipaWeight: 0.65 });`
   then `model.transcribeWaveform(pcmFloat32, sampleRate, { hotwords })`.
 - Returns `{ text, ipa, wordIpa, phonemes, words, phonemeSpans, durationMs, hotwordMatches }`.
 

@@ -21,8 +21,10 @@ golden corpus (`tests/fixtures/`).
 
 Package assets (under `python/src/hama/assets` and `ts/src/assets`) contain:
 
+- `asr_v4_int4.hama` (Tiny-ASR v4 Dual-Head `E022`, 8.60 MiB `Q4_G32` INT4 looped Conformer: English BPE text + 40ms Clean IPA)
+- `en_word_50k_ipa_2gram.hwm` (`HWM2` 50k-word / 150k-bigram LM + embedded 50k Clean-IPA lexicon, 1.52 MiB / 823 KB gzip)
 - `encoder.hama` + `decoder_step.hama` (split G2P weight packages)
-- `asr_waveform.hama` (v3 Conformer ASR waveform weights, ~4.7 MB)
+- `asr_waveform.hama` (v3 Conformer phoneme ASR waveform weights, ~4.7 MB)
 - `p2g.hama` + `p2g_vocab.json` (phoneme-to-grapheme PrefixLM; float16 weights, ~14.6 MB)
 - `g2p_vocab.json`
 - `hama.wasm` (TypeScript only)
@@ -120,6 +122,7 @@ This is example-only; no new runtime dependencies were added to `hama`.
 
 The public API lives in `hama.__init__`:
 
+- `transcribe(audio, *, hotwords=None)` / `ASRV4Model` – single-pass English text + 40ms Clean-IPA speech recognition (`E022` 8.60 MiB INT4 + `50k` `HWM2` rescoring, 3.90% LS-Clean WER, acoustic IPA hotwords)
 - `split_text_to_jamo` / `join_jamo_tokens` – reversible Hangul disassembly
 - `G2PModel.predict(text)` – returns canonical IPA, a display-friendly IPA string,
   and `phoneme -> char_index` alignments derived from attention weights
@@ -218,6 +221,7 @@ import { G2PNodeModel } from "hama-js/g2p";
 
 API overview:
 
+- `createASRV4({ modelPath?, wordLmPath?, beamSize?, ipaWeight?, hotwords? })` / `ASRV4Model.fromBytes(wasm, modelBytes, opts)` – single-pass English text + 40ms Clean-IPA speech recognition (`E022` 8.60 MiB INT4 + `50k` `HWM2` rescoring)
 - `G2PNodeModel.create({ modelPath?, encoderModelPath?, decoderStepModelPath?, maxInputLen?, maxOutputLen? })`
 - `model.predict(text, { splitDelimiter?: /\s+/u by default, outputDelimiter?: " ", preserveLiterals?: "none" | "punct" })`
   → `{ ipa, displayIpa, alignments }`
