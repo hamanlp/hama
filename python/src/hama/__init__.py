@@ -24,6 +24,7 @@ from .asr_v4 import (
     ASRV4Model,
     ASRV4PhonemeSpan,
     ASRV4Result,
+    ASRV4Size,
     WordSpan,
 )
 from .word_lm import (
@@ -85,12 +86,13 @@ def transcribe(
     *,
     sample_rate: int | None = None,
     model_path: str | Path | None = None,
+    size: ASRV4Size = "base",
     hotwords: list[str | HotwordTerm] | None = None,
 ) -> ASRV4Result:
-    """One-line Tiny-ASR v4 Dual-Head transcription (returns `.text`, `.ipa`, `.words`, `.phoneme_spans`, `.hotword_matches`)."""
-    key = str(model_path or "__default__")
+    """One-line speech-to-text transcription (`size='base'` <10 MB default, or `size='tiny'` <5 MB)."""
+    key = f"path:{model_path}" if model_path is not None else f"size:{size}"
     if key not in _DEFAULT_ASR_V4:
-        _DEFAULT_ASR_V4[key] = ASRV4Model(model_path=model_path)
+        _DEFAULT_ASR_V4[key] = ASRV4Model(model_path=model_path, size=size)
     return _DEFAULT_ASR_V4[key].transcribe(audio, sample_rate=sample_rate, hotwords=hotwords)
 
 
@@ -125,6 +127,7 @@ __all__ = [
     "ASRV4Model",
     "ASRV4PhonemeSpan",
     "ASRV4Result",
+    "ASRV4Size",
     "WordSpan",
     "CompactWordBigramLM",
     "HotwordTerm",

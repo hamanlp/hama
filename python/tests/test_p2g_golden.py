@@ -18,7 +18,7 @@ _cases = json.loads((FIX / "p2g_golden.json").read_text())
 
 @pytest.fixture(scope="module")
 def model() -> P2GModel:
-    return P2GModel()
+    return P2GModel(model_path=REPO / "zig" / "models" / "p2g.hama")
 
 
 @pytest.mark.parametrize("case", _cases, ids=[str(i) for i in range(len(_cases))])

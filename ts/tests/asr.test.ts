@@ -6,6 +6,8 @@ import path from "node:path";
 import { ASRNodeModel, decodeCtcTokens } from "../src/asr";
 import { ASR_VOCAB } from "../src/engine";
 
+const LEGACY_ASR_MODEL = path.resolve(import.meta.dir, "../../zig/models/asr_waveform.hama");
+
 describe("decodeCtcTokens", () => {
   it("collapses repeats, removes blank, and splits word boundaries", () => {
     const decoderTokens = ["a", "b", "<wb>", "<blank>"];
@@ -22,13 +24,13 @@ describe("decodeCtcTokens", () => {
 
 describe("ASRNodeModel (wasm backend)", () => {
   it("is waveform-only", async () => {
-    const model = await ASRNodeModel.create();
+    const model = await ASRNodeModel.create({ modelPath: LEGACY_ASR_MODEL });
     expect(model.inputFormat).toBe("waveform");
     expect("transcribeFeatures" in model).toBe(false);
   });
 
   it("runs waveform inference (with resampling)", async () => {
-    const model = await ASRNodeModel.create({ sampleRate: 16000 });
+    const model = await ASRNodeModel.create({ modelPath: LEGACY_ASR_MODEL, sampleRate: 16000 });
     const sampleRate = 8000;
     const n = sampleRate;
     const waveform = new Float32Array(n);
@@ -42,7 +44,7 @@ describe("ASRNodeModel (wasm backend)", () => {
   });
 
   it("runs wav file inference", async () => {
-    const model = await ASRNodeModel.create();
+    const model = await ASRNodeModel.create({ modelPath: LEGACY_ASR_MODEL });
     const sampleRate = 16000;
     const n = Math.floor(sampleRate * 0.4);
     const pcm16 = new Int16Array(n);
@@ -63,7 +65,12 @@ describe("ASRNodeModel (wasm backend)", () => {
   });
 
   it("applies temperature before decode scoring (private argmaxFrames)", async () => {
-    const model = await ASRNodeModel.create({ temperature: 0.5, blankBias: 0.25, unkBias: 0.0 });
+    const model = await ASRNodeModel.create({
+      modelPath: LEGACY_ASR_MODEL,
+      temperature: 0.5,
+      blankBias: 0.25,
+      unkBias: 0.0,
+    });
     const blankId = (model as any).blankId as number;
     const T = 4;
     const logits = new Float32Array(T * ASR_VOCAB).fill(-10.0);

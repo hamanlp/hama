@@ -1,5 +1,14 @@
 # Changelog
 
+## v1.10.0 - 2026-12-20
+
+- Added lazy `<5 MB` (`tiny`) and `<10 MB` (`base`) speech-to-text model tiers sharing the bundled `50k` `HWM2` rescorer and Zig/WASM engine:
+  - **Bundled `tiny` model (`asr_v4_tiny_int4.hama`, `4.43 MiB` `Q4_G32` INT4):** `6.02%` greedy / `5.15%` LibriSpeech clean WER with rescoring, `2.57%` PER, `~45× RT` on 1 CPU thread.
+  - **Default `base` model (`asr_v4_int4.hama`, `8.60 MiB` `Q4_G32` INT4):** `4.71%` greedy / `3.90%` LibriSpeech clean WER with rescoring, `1.98%` PER.
+  - **Python:** `hama.transcribe(audio, size="tiny" | "base")` and `ASRV4Model(size="tiny" | "base")` load only the requested weight file into RAM.
+  - **TypeScript (`hama-js`):** `createASRV4({ size: "tiny" | "base" })` in Node/Bun, plus dedicated tree-shakeable subpath exports **`hama-js/asr/tiny`**, **`hama-js/asr/tiny/browser`**, **`hama-js/asr/base`**, and **`hama-js/asr/base/browser`**. Each browser subpath resolves only its own `.hama` file via static `new URL(..., import.meta.url)` so bundlers never emit or fetch the other tier.
+- Removed legacy `p2g.hama` (`14.6 MB`) and `asr_waveform.hama` (`4.7 MB`) from the shipped Python wheel and npm package (`-19.3 MB` savings, bringing the wheel down to `~19 MiB` even with both `tiny` and `base` models included). `ASRModel`, `P2GModel`, `ASRNodeModel`, `P2GNodeModel`, `ASRBrowserModel`, and `P2GBrowserModel` remain available when passed an explicit `model_path` / `modelPath` / `modelUrl`.
+
 ## v1.9.0 - 2026-12-19
 
 - Upgraded the bundled **Tiny-ASR v4 Dual-Head** model from `E015` (4.68 MB INT8) to **`E022` (`asr_v4_int4.hama`, 8.60 MiB `Q4_G32` INT4)** — a 4-loop (`18` effective-layer, `d=384`) Looped Conformer with per-loop FiLM, LoRA, acoustic anchor gating, and multi-scale convolutions, trained on `11,409h` of permissive audio with dual-teacher ensemble distillation (`parakeet-ctc-1.1b` + `0.6b`).

@@ -19,10 +19,16 @@ export function resolveModelBytes(pathOrDir: string | undefined, asset: string):
     let f = pathOrDir;
     if (fs.existsSync(f) && fs.statSync(f).isDirectory()) {
       f = path.join(f, asset);
-    } else if (!f.endsWith(".hama")) {
-      f = f.replace(/\.[^./\\]+$/, "") + ".hama";
+    } else if (f.endsWith(".onnx")) {
+      f = f.replace(/\.onnx$/, ".hama");
     }
     return new Uint8Array(fs.readFileSync(f));
   }
-  return new Uint8Array(fs.readFileSync(path.join(assetDir, asset)));
+  const bundled = path.join(assetDir, asset);
+  if (!fs.existsSync(bundled)) {
+    throw new Error(
+      `Bundled asset '${asset}' is not included in hama-js v1.10.0+. Pass an explicit modelPath, or use createASRV4() / hama-js/asr/tiny / hama-js/asr/base.`,
+    );
+  }
+  return new Uint8Array(fs.readFileSync(bundled));
 }

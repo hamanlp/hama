@@ -58,7 +58,13 @@ def _read_asr_hama_bytes(path_like) -> bytes:
         if p.suffix != ".hama":
             p = p.with_suffix(".hama")
         return p.read_bytes()
-    return resources.files("hama.assets").joinpath("asr_waveform.hama").read_bytes()
+    try:
+        return resources.files("hama.assets").joinpath("asr_waveform.hama").read_bytes()
+    except FileNotFoundError as exc:
+        raise FileNotFoundError(
+            "Legacy `asr_waveform.hama` is no longer bundled as of hama v1.10.0. "
+            "Pass an explicit `model_path='/path/to/asr_waveform.hama'`, or use `hama.transcribe()` / `ASRV4Model`."
+        ) from exc
 
 
 def _to_float32_mono(waveform: np.ndarray) -> np.ndarray:

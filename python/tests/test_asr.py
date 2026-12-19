@@ -7,6 +7,8 @@ import numpy as np
 
 from hama import ASRDecodeConfig, ASRModel, decode_ctc_tokens
 
+LEGACY_ASR_MODEL = Path(__file__).resolve().parents[2] / "zig" / "models" / "asr_waveform.hama"
+
 
 def test_decode_ctc_tokens_collapses_repeats_and_removes_blank():
     decoder_tokens = ["a", "b", "<wb>", "<blank>"]
@@ -25,14 +27,14 @@ def test_decode_ctc_tokens_collapses_repeats_and_removes_blank():
 
 
 def test_asr_is_waveform_only():
-    model = ASRModel()
+    model = ASRModel(model_path=LEGACY_ASR_MODEL)
     assert model.input_format == "waveform"
     assert not hasattr(model, "transcribe_features")
     assert not hasattr(model, "transcribe_features_batch")
 
 
 def test_asr_transcribe_waveform_runs():
-    model = ASRModel(model_sample_rate=16000)
+    model = ASRModel(model_path=LEGACY_ASR_MODEL, model_sample_rate=16000)
     sr = 8000
     t = np.arange(sr, dtype=np.float32) / sr
     waveform = 0.1 * np.sin(2.0 * np.pi * 220.0 * t).astype(np.float32)
@@ -57,13 +59,13 @@ def test_asr_transcribe_file_runs(tmp_path: Path):
         wf.setframerate(sr)
         wf.writeframes(pcm16.tobytes())
 
-    model = ASRModel()
+    model = ASRModel(model_path=LEGACY_ASR_MODEL)
     result = model.transcribe_file(wav_path)
     assert result.num_frames > 0
 
 
 def test_asr_unk_bias_can_suppress_unk_predictions():
-    model = ASRModel(decode=ASRDecodeConfig(unk_bias=-10.0))
+    model = ASRModel(model_path=LEGACY_ASR_MODEL, decode=ASRDecodeConfig(unk_bias=-10.0))
     unk_id = model.decoder_tokens.index("<unk>")
     target_id = next(
         idx
@@ -81,7 +83,7 @@ def test_asr_unk_bias_can_suppress_unk_predictions():
 
 
 def test_asr_temperature_is_applied_before_argmax():
-    model = ASRModel(decode=ASRDecodeConfig(temperature=0.5, blank_bias=0.25, unk_bias=0.0))
+    model = ASRModel(model_path=LEGACY_ASR_MODEL, decode=ASRDecodeConfig(temperature=0.5, blank_bias=0.25, unk_bias=0.0))
     token_a = next(
         idx for idx, token in enumerate(model.decoder_tokens) if token not in {"<blank>", "<wb>", "<unk>"}
     )

@@ -1,6 +1,6 @@
 {
   "name": "hama-js",
-  "version": "1.9.0",
+  "version": "1.10.0",
   "description": "G2P, Tiny-ASR v4 Dual-Head, phoneme-ASR, and P2G inference for Node, Bun, Cloudflare Workers, and browsers, powered by a self-contained WASM SIMD engine (no onnxruntime).",
   "homepage": "https://hamanlp.org",
   "repository": {
@@ -32,6 +32,26 @@
       "browser": "./dist/browser/browser.js",
       "import": "./dist/node/index.js",
       "types": "./dist/types/index.d.ts"
+    },
+    "./asr/tiny": {
+      "browser": "./dist/browser/asr-tiny.browser.js",
+      "worker": "./dist/browser/asr-tiny.browser.js",
+      "import": "./dist/node/asr-tiny.js",
+      "types": "./dist/types/asr-tiny.d.ts"
+    },
+    "./asr/tiny/browser": {
+      "import": "./dist/browser/asr-tiny.browser.js",
+      "types": "./dist/types/asr-tiny.browser.d.ts"
+    },
+    "./asr/base": {
+      "browser": "./dist/browser/asr-base.browser.js",
+      "worker": "./dist/browser/asr-base.browser.js",
+      "import": "./dist/node/asr-base.js",
+      "types": "./dist/types/asr-base.d.ts"
+    },
+    "./asr/base/browser": {
+      "import": "./dist/browser/asr-base.browser.js",
+      "types": "./dist/types/asr-base.browser.d.ts"
     },
     "./p2g": {
       "browser": "./dist/browser/browser.js",
@@ -84,6 +104,18 @@
       "asr": [
         "dist/types/index.d.ts"
       ],
+      "asr/tiny": [
+        "dist/types/asr-tiny.d.ts"
+      ],
+      "asr/tiny/browser": [
+        "dist/types/asr-tiny.browser.d.ts"
+      ],
+      "asr/base": [
+        "dist/types/asr-base.d.ts"
+      ],
+      "asr/base/browser": [
+        "dist/types/asr-base.browser.d.ts"
+      ],
       "p2g": [
         "dist/types/index.d.ts"
       ],
@@ -113,7 +145,7 @@
     "build:node": "tsc -p tsconfig.node.json && rm -rf dist/node/assets && mkdir -p dist/node/assets && cp -R src/assets/. dist/node/assets",
     "build:browser": "tsc -p tsconfig.browser.json && rm -rf dist/browser/assets && mkdir -p dist/browser/assets && cp -R src/assets/. dist/browser/assets",
     "test": "bun test",
-    "demo:build": "bun build demo/main.ts --outdir demo/dist --format esm --target browser && cp demo/index.html demo/dist/index.html && mkdir -p demo/dist/assets && cp src/assets/hama.wasm src/assets/encoder.hama src/assets/decoder_step.hama src/assets/asr_waveform.hama src/assets/p2g.hama src/assets/p2g_vocab.json src/assets/g2p_vocab.json demo/dist/assets/",
+    "demo:build": "bun build demo/main.ts --outdir demo/dist --format esm --target browser && cp demo/index.html demo/dist/index.html && mkdir -p demo/dist/assets && cp src/assets/hama.wasm src/assets/encoder.hama src/assets/decoder_step.hama src/assets/asr_v4_int4.hama src/assets/asr_v4_tiny_int4.hama src/assets/en_word_50k_ipa_2gram.hwm src/assets/p2g_vocab.json src/assets/g2p_vocab.json demo/dist/assets/",
     "demo": "bun run demo:build && cd demo/dist && python3 -m http.server 8123 --bind 127.0.0.1",
     "prepublishOnly": "bun run build",
     "validate:model": "bun run scripts/validate-model.ts",

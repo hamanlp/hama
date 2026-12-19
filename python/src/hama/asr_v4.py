@@ -16,7 +16,14 @@ from importlib import resources
 import json
 import math
 from pathlib import Path
-from typing import Any, List, Mapping, Optional, Sequence
+from typing import Any, List, Literal, Mapping, Optional, Sequence
+
+ASRV4Size = Literal["base", "tiny"]
+
+_ASR_V4_ASSET_BY_SIZE: dict[str, str] = {
+    "base": "asr_v4_int4.hama",
+    "tiny": "asr_v4_tiny_int4.hama",
+}
 
 import numpy as np
 
@@ -61,18 +68,25 @@ class ASRV4Result:
     hotword_matches: List[HotwordMatch] = field(default_factory=list)
 
 
-def _read_v4_hama_bytes(model: str | Path | bytes | None) -> bytes:
+def _read_v4_hama_bytes(
+    model: str | Path | bytes | None,
+    size: ASRV4Size = "base",
+) -> bytes:
     if isinstance(model, (bytes, bytearray, memoryview)):
         return bytes(model)
     if model is not None:
         p = Path(str(model))
         if p.exists():
             return p.read_bytes()
+        raise FileNotFoundError(f"ASR v4 model file not found: {p}")
+    asset_name = _ASR_V4_ASSET_BY_SIZE.get(size)
+    if asset_name is None:
+        raise ValueError(f"Unknown ASR v4 size {size!r}; expected 'base' or 'tiny'.")
     try:
-        return resources.files("hama.assets").joinpath("asr_v4_int4.hama").read_bytes()
+        return resources.files("hama.assets").joinpath(asset_name).read_bytes()
     except FileNotFoundError as exc:
         raise FileNotFoundError(
-            "No default `asr_v4_int4.hama` asset found; pass `model_path='/path/to/model.hama'`."
+            f"No default `{asset_name}` asset found; pass `model_path='/path/to/model.hama'`."
         ) from exc
 
 
@@ -219,6 +233,7 @@ class ASRV4Model:
         self,
         model_path: str | Path | bytes | None = None,
         *,
+        size: ASRV4Size = "base",
         text_tokens: Sequence[str] | None = None,
         phoneme_tokens: Sequence[str] | None = None,
         chunk_length_s: float = 25.0,
@@ -230,7 +245,8 @@ class ASRV4Model:
         ipa_weight: float | None = None,
         hotwords: Sequence[str | HotwordTerm | Mapping[str, Any]] | None = None,
     ):
-        raw_bytes = _read_v4_hama_bytes(model_path)
+        self.size: ASRV4Size | None = size if model_path is None else None
+        raw_bytes = _read_v4_hama_bytes(model_path, size=size)
         self.session = _engine.AsrV4Session(raw_bytes)
         meta_raw = self.session.meta_bytes()
         meta = json.loads(meta_raw.decode("utf-8")) if meta_raw else {}

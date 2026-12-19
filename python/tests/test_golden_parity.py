@@ -29,7 +29,7 @@ def g2p_model() -> G2PModel:
 
 @pytest.fixture(scope="module")
 def asr_model() -> ASRModel:
-    return ASRModel()
+    return ASRModel(model_path=REPO / "zig" / "models" / "asr_waveform.hama")
 
 
 @pytest.mark.parametrize("case", _g2p_cases, ids=[c["name"] for c in _g2p_cases])

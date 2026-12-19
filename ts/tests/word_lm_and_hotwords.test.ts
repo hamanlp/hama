@@ -2,10 +2,14 @@ import fs from "node:fs";
 import path from "node:path";
 import { describe, expect, test } from "bun:test";
 import {
+  ASRNodeModel,
   ASRV4Model,
   CompactWordBigramLM,
   createASRV4,
+  P2GNodeModel,
 } from "../src/index.js";
+import { createASRV4 as createASRV4Tiny } from "../src/asr-tiny.js";
+import { createASRV4 as createASRV4Base } from "../src/asr-base.js";
 import {
   CLEAN_EN_IPA_PHONES,
   ctcForwardLogProb,
@@ -156,5 +160,35 @@ describe("HWM2 Word-2g + Dual-Head Clean-IPA Rescoring & Hotwords", () => {
     } finally {
       model.dispose();
     }
+  });
+
+  test("tiny and base subpaths and size option load lazily and independently", async () => {
+    const tiny = await createASRV4Tiny();
+    const tinyByOpt = await createASRV4({ size: "tiny" });
+    const base = await createASRV4Base();
+    try {
+      expect(tiny.subsampleFactor).toBe(4);
+      expect(tinyByOpt.subsampleFactor).toBe(4);
+      expect(base.subsampleFactor).toBe(4);
+      expect(tiny.transcribeWaveform(new Float32Array(8000), 16000).durationMs).toBe(500);
+      expect(tinyByOpt.transcribeWaveform(new Float32Array(8000), 16000).durationMs).toBe(500);
+      expect(base.transcribeWaveform(new Float32Array(8000), 16000).durationMs).toBe(500);
+    } finally {
+      tiny.dispose();
+      tinyByOpt.dispose();
+      base.dispose();
+    }
+
+    // Verify browser subpath bundles never cross-reference the other model weight file
+    const tinyBrowserSrc = fs.readFileSync(path.resolve(import.meta.dir, "../src/asr-tiny.browser.ts"), "utf-8");
+    const baseBrowserSrc = fs.readFileSync(path.resolve(import.meta.dir, "../src/asr-base.browser.ts"), "utf-8");
+    expect(tinyBrowserSrc).toContain("asr_v4_tiny_int4.hama");
+    expect(tinyBrowserSrc).not.toContain("asr_v4_int4.hama");
+    expect(baseBrowserSrc).toContain("asr_v4_int4.hama");
+    expect(baseBrowserSrc).not.toContain("asr_v4_tiny_int4.hama");
+
+    // Legacy bundled weights removed in v1.10.0
+    await expect(ASRNodeModel.create()).rejects.toThrow("not included");
+    await expect(P2GNodeModel.create()).rejects.toThrow("not included");
   });
 });

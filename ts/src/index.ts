@@ -301,15 +301,28 @@ export {
   type WordSpan,
 } from "./asr_v4.js";
 
+export type ASRV4Size = "base" | "tiny";
+
+const ASR_V4_ASSET_BY_SIZE: Record<ASRV4Size, string> = {
+  base: "asr_v4_int4.hama",
+  tiny: "asr_v4_tiny_int4.hama",
+};
+
 export interface ASRV4NodeOptions extends ASRV4InitOptions {
+  /** Bundled model tier when `modelPath` is omitted: `"base"` (<10 MB, default) or `"tiny"` (<5 MB). */
+  size?: ASRV4Size;
   modelPath?: string;
   wordLmPath?: string | null;
 }
 
 export const createASRV4 = async (options: ASRV4NodeOptions = {}): Promise<ASRV4Model> => {
-  const { modelPath, wordLmPath, wordLm, ...rest } = options;
+  const { size = "base", modelPath, wordLmPath, wordLm, ...rest } = options;
+  const defaultAsset = ASR_V4_ASSET_BY_SIZE[size];
+  if (!defaultAsset) {
+    throw new Error(`Unknown ASR v4 size '${String(size)}'; expected 'base' or 'tiny'.`);
+  }
   const engine = await getEngine();
-  const modelBytes = resolveModelBytes(modelPath, "asr_v4_int4.hama");
+  const modelBytes = resolveModelBytes(modelPath, defaultAsset);
   let resolvedLm = wordLm;
   if (resolvedLm === undefined && wordLmPath !== null) {
     try {

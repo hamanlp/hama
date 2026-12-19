@@ -4,5 +4,11 @@
     "outDir": "dist/browser",
     "lib": ["DOM", "ES2021"]
   },
-  "include": ["src/browser.ts", "src/jamo.ts", "src/tokenizer.ts"]
+  "include": [
+    "src/browser.ts",
+    "src/asr-tiny.browser.ts",
+    "src/asr-base.browser.ts",
+    "src/jamo.ts",
+    "src/tokenizer.ts"
+  ]
 }
