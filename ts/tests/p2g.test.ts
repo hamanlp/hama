@@ -15,8 +15,10 @@ interface P2GCase {
 }
 const cases = JSON.parse(fs.readFileSync(path.join(fixtures, "p2g_golden.json"), "utf-8")) as P2GCase[];
 
+const LEGACY_P2G_MODEL = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "..", "zig", "models", "p2g.hama");
+
 describe("P2G golden parity (wasm vs PyTorch)", () => {
-  const modelPromise = P2GNodeModel.create(); // one engine + handle for all cases
+  const modelPromise = P2GNodeModel.create({ modelPath: LEGACY_P2G_MODEL }); // one engine + handle for all cases
   for (let i = 0; i < cases.length; i++) {
     const c = cases[i];
     it(`p2g: ${i}`, async () => {

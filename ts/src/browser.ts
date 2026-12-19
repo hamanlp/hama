@@ -362,6 +362,11 @@ export class ASRBrowserModel {
   }
 
   static async create(options: ASRBrowserOptions = {}): Promise<ASRBrowserModel> {
+    if (!options.modelUrl) {
+      throw new Error(
+        "Legacy `asr_waveform.hama` is no longer bundled as of hama-js v1.10.0. Pass `modelUrl`, or use `hama-js/asr/tiny/browser` or `hama-js/asr/base/browser`.",
+      );
+    }
     const engine = await getBrowserEngine();
     const [decoderTokens, modelBytes] = await Promise.all([
       loadDecoderTokens(options.vocabUrl),
@@ -486,6 +491,11 @@ export class P2GBrowserModel {
   }
 
   static async create(options: P2GBrowserOptions = {}): Promise<P2GBrowserModel> {
+    if (!options.modelUrl) {
+      throw new Error(
+        "Legacy `p2g.hama` is no longer bundled as of hama-js v1.10.0. Pass `modelUrl`, or use `hama-js/asr/tiny/browser` or `hama-js/asr/base/browser`.",
+      );
+    }
     const engine = await getBrowserEngine();
     const handle = engine.loadP2g(await resolveModelBytes(options.modelUrl, "p2g.hama"));
     let tokens = (p2gVocabData as { tokens: string[] }).tokens;

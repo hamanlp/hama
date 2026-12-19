@@ -139,6 +139,7 @@ def test_40ms_ipa_hotword_snapping_and_no_false_positives() -> None:
 
 def test_default_bundled_e022_model_loads_and_runs() -> None:
     with hama.ASRV4Model() as m:
+        assert m.size == "base"
         assert m.subsample_factor == 4
         assert m.word_lm is not None
         assert len(m.word_lm.words) == 50_000
@@ -147,3 +148,32 @@ def test_default_bundled_e022_model_loads_and_runs() -> None:
         res = m.transcribe_waveform(silence, 16000, hotwords=["WebAssembly", "SIMD"])
         assert res.duration_ms == 1000.0
         assert res.hotword_matches == []
+
+
+def test_tiny_bundled_model_loads_and_runs() -> None:
+    with hama.ASRV4Model(size="tiny") as m:
+        assert m.size == "tiny"
+        assert m.spec.get("d_model") == 288
+        assert m.subsample_factor == 4
+        assert m.word_lm is not None
+        assert len(m.word_lm.words) == 50_000
+        silence = np.zeros((16000,), dtype=np.float32)
+        res = m.transcribe_waveform(silence, 16000)
+        assert res.duration_ms == 1000.0
+
+    # Top-level helper routes size="tiny" independently
+    res2 = hama.transcribe(np.zeros((8000,), dtype=np.float32), sample_rate=16000, size="tiny")
+    assert res2.duration_ms == 500.0
+
+
+def test_invalid_size_and_removed_legacy_assets_raise_cleanly() -> None:
+    import pytest
+
+    with pytest.raises(ValueError, match="expected 'base' or 'tiny'"):
+        hama.ASRV4Model(size="huge")  # type: ignore[arg-type]
+
+    with pytest.raises(FileNotFoundError, match="no longer bundled"):
+        hama.ASRModel()
+
+    with pytest.raises(FileNotFoundError, match="no longer bundled"):
+        hama.P2GModel()

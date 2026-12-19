@@ -124,7 +124,13 @@ def _read_p2g_hama(path_like) -> bytes:
         if p.suffix != ".hama":
             p = p.with_suffix(".hama")
         return p.read_bytes()
-    return resources.files("hama.assets").joinpath("p2g.hama").read_bytes()
+    try:
+        return resources.files("hama.assets").joinpath("p2g.hama").read_bytes()
+    except FileNotFoundError as exc:
+        raise FileNotFoundError(
+            "Legacy `p2g.hama` is no longer bundled as of hama v1.10.0. "
+            "Pass an explicit `model_path='/path/to/p2g.hama'`, or use `hama.transcribe()` / `ASRV4Model`."
+        ) from exc
 
 
 class P2GModel:

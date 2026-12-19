@@ -43,6 +43,12 @@ Inference engine (since v1.4.0):
   rescoring, `4.71%` greedy with `0.00%` 4-bit PTQ drop, `8.89%` LS-Other, `16.20%` AMI,
   `1.98%` PER) and upgrades the bundled `HWM2` rescorer to `en_word_50k_ipa_2gram.hwm`
   (1.52 MiB / 823 KB gzip: 50k words + 150k bigrams + embedded 50k Clean-IPA lexicon).
+- v1.10.0 adds lazy `<5 MB` (`tiny`) and `<10 MB` (`base`) speech-to-text model tiers
+  (`size="tiny" | "base"` in Python, `hama-js/asr/tiny`, `hama-js/asr/tiny/browser`,
+  `hama-js/asr/base`, `hama-js/asr/base/browser` in TypeScript) by bundling `asr_v4_tiny_int4.hama`
+  (`4.43 MiB` INT4, `5.15%` LS-Clean WER w/ LM, `6.02%` greedy, `2.57%` PER) alongside
+  `asr_v4_int4.hama`, and removes legacy `p2g.hama` (`14.6 MB`) and `asr_waveform.hama`
+  (`4.7 MB`) from shipped packages (`ASRModel` / `P2GModel` still work with explicit paths/URLs).
 - The engine reproduces the previous ONNX Runtime outputs byte-for-byte on a committed
   golden corpus (`tests/fixtures/`).
 
@@ -92,13 +98,12 @@ TypeScript package layout:
 Shipped Model Assets
 -------------------
 Python and TS embed these assets under package-specific `assets/` directories:
-- `asr_v4_int4.hama`         (Tiny-ASR v4 Dual-Head E022 8.60 MiB Q4_G32 INT4 4-loop 40ms Conformer, embedded BPE + Clean-IPA vocabs)
-- `en_word_50k_ipa_2gram.hwm` (Hama Word Model `HWM2`, 1.52 MiB / 823 KB gzip: 50k English words + 150k word bigrams + embedded 50k Clean-IPA lexicon for Dual-Head CTC cross-rescoring)
+- `asr_v4_int4.hama`         (English speech-to-text `base` model, 8.60 MiB Q4_G32 INT4, 3.90% LS-Clean WER w/ 50k HWM2)
+- `asr_v4_tiny_int4.hama`    (English speech-to-text `tiny` model, 4.43 MiB Q4_G32 INT4, 5.15% LS-Clean WER w/ LM)
+- `en_word_50k_ipa_2gram.hwm` (Hama Word Model `HWM2`, 1.52 MiB / 823 KB gzip: 50k English words + 150k word bigrams + embedded 50k Clean-IPA lexicon)
 - `encoder.hama`             (G2P encoder weights)
 - `decoder_step.hama`        (G2P decoder-step weights)
-- `asr_waveform.hama`        (v3 phoneme ASR waveform model weights)
-- `p2g.hama`                 (P2G PrefixLM weights) + `p2g_vocab.json`
-- `g2p_vocab.json`
+- `g2p_vocab.json` + `p2g_vocab.json`
 - `hama.wasm`                (TypeScript only — 192 KB / 75 KB gzip SIMD128 engine)
 
 `.hama` files are flat weight archives (HAMAPK v1/v2/v3, parser: `zig/src/pkg.zig`).
@@ -283,8 +288,9 @@ res = hama.transcribe("sample.wav", hotwords=["WebAssembly", "INT8", "SIMD", "ON
 print(res.text, res.word_ipa, res.hotword_matches)
 ```
 Constructor:
-- `ASRV4Model(model_path=None, *, beam_size=None, word_lm="auto", lm_weight=0.15, word_bonus=0.90, ipa_weight=None, hotwords=None, chunk_length_s=25.0, overlap_s=2.0)`
-- Defaults when `model_path=None`: loads bundled `E022` 8.60 MiB INT4 model + 1.52 MiB `en_word_50k_ipa_2gram.hwm` (`beam_size=12`, `ipa_weight=0.65`).
+- `ASRV4Model(model_path=None, *, size="base", beam_size=None, word_lm="auto", lm_weight=0.15, word_bonus=0.90, ipa_weight=None, hotwords=None, chunk_length_s=25.0, overlap_s=2.0)`
+- `size="base"` (default) loads `asr_v4_int4.hama` (8.60 MiB); `size="tiny"` loads `asr_v4_tiny_int4.hama` (4.43 MiB); both auto-load `en_word_50k_ipa_2gram.hwm` (`beam_size=12`, `ipa_weight=0.65`).
+- Top-level `hama.transcribe(audio, *, size="base" | "tiny", hotwords=None)` caches each tier lazily.
 - Returns `ASRV4Result(text, ipa, word_ipa, phonemes, words, phoneme_spans, duration_ms, hotword_matches)`.
 
 
@@ -479,9 +485,11 @@ Core TS exports:
 - tokenizer/jamo helpers
 
 Tiny-ASR v4 (TS — Node/Bun & Browser):
-- Node/Bun: `const model = await createASRV4();` (auto-loads bundled `asr_v4_int4.hama` + `en_word_50k_ipa_2gram.hwm`),
-  then `model.transcribeWavBytes(wavBytes, { hotwords: ["WebAssembly", "SIMD"] })` or `model.transcribeWaveform(pcm, sampleRate, { hotwords })`.
-- Browser: `const model = await ASRV4Model.fromBytes(wasmBytes, modelBytes, { wordLm: hwmBytes, beamSize: 12, ipaWeight: 0.65 });`
+- Node/Bun: `const model = await createASRV4({ size: "base" | "tiny" });` or dedicated subpaths `import { createASRV4 } from "hama-js/asr/tiny"` / `"hama-js/asr/base"`,
+  then `model.transcribeWavBytes(wavBytes, { hotwords })` or `model.transcribeWaveform(pcm, sampleRate, { hotwords })`.
+- Browser (lazy subpath exports — zero manual fetch, bundler emits only the chosen tier):
+  `const { createASRV4 } = await import("hama-js/asr/tiny/browser");` (or `"hama-js/asr/base/browser"`), then `const model = await createASRV4();`.
+- Low-level manual loader: `ASRV4Model.fromBytes(wasmBytes, modelBytes, { wordLm: hwmBytes, beamSize: 12, ipaWeight: 0.65 })`.
   then `model.transcribeWaveform(pcmFloat32, sampleRate, { hotwords })`.
 - Returns `{ text, ipa, wordIpa, phonemes, words, phonemeSpans, durationMs, hotwordMatches }`.
 

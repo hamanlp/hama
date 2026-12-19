@@ -59,11 +59,13 @@ const wavSampleRate = (wavPath: string): number => {
   return buf.readUInt32LE(24); // standard 44-byte PCM header: sampleRate at offset 24
 };
 
+const legacyAsrModel = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "..", "zig", "models", "asr_waveform.hama");
+
 describe("ASR golden parity (wasm vs ORT)", () => {
   for (const c of asrCases) {
     it(`asr: ${c.name}`, async () => {
       const wavPath = path.join(fixturesDir, c.wav);
-      const model = await ASRNodeModel.create();
+      const model = await ASRNodeModel.create({ modelPath: legacyAsrModel });
       const result = await model.transcribeWavFile(wavPath);
       // Frame count is determined by sample count (same resampled length across
       // runtimes) so it must match for every clip.
